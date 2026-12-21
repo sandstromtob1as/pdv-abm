@@ -1,0 +1,4323 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.4" snapToGrid="true">
+  <code><![CDATA[; =============================================================================
+; University Firearm PDV Incident Agent-Based Model (NetLogo 7.0.4)
+; Implemented strictly from ODD_Specification_v1.md (Grimm et al., 2020)
+; Pure built-in NetLogo 7.0.4 primitives — no external extensions required.
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; 1. GLOBAL VARIABLES (Section 2.2D)
+; Note: Interface controls (Section 2.2A-C) are declared automatically by widgets.
+; -----------------------------------------------------------------------------
+globals [
+  active-seed
+  attack-started?
+  attack-start-tick
+  perpetrator-neutralized?
+  neutralized-tick
+  first-112-tick
+  pdv-confirmed-tick
+  police-dispatch-tick
+  fire-dispatch-tick
+  ems-dispatch-tick
+  police-wave1-arrived?
+  police-wave2-arrived?
+  fire-arrived?
+  ems-wave1-arrived?
+  ems-wave2-arrived?
+  first-arrival-tick
+  two-agencies-arrived-tick
+  fire-blueprints-shared?
+  windshield-report-sent?
+  windshield-report-tick
+  joint-command-established?
+  medical-direction-active?
+  vma-sent?
+  vma-sent-tick
+  network-load
+  network-capacity
+  active-112-calls
+  calls-112-connected
+  calls-112-dropped
+  structured-112-count
+  vague-112-count
+  rumor-calls-112
+  pending-112-relays
+  intel-perp-patch
+  intel-perp-tick
+  intel-is-rumor?
+  last-bfs-intel-patch
+  last-bfs-perp-patch
+  max-bystanders
+  bystanders-spawned
+  bystanders-turned-away
+  ambulances-available
+  ambulance-return-queue
+  casualties-treated-ca
+  casualties-at-ccp
+  casualties-in-hospital
+  phone-compromise-events
+  total-shots-fired
+  responder-casualties
+  exit-patches-list
+  ccp-patch
+  command-patch
+  staging-north-patch
+  staging-south-patch
+  staging-exposed-patch
+  ; [Spec Gap: SG-01] Section 7.5E requires prioritizing direct police visual contact
+  ; within the last 5 s over 112 relays, without declaring a tracking variable in Section 2.2D.
+  last-police-visual-tick
+  ; [Spec Gap: SG-11] Cached target patch for on-demand shortest-path BFS (dist-nav)
+  ; used by perpetrator/police/responders navigating around Map B crooked bends.
+  last-bfs-nav-target
+  last-bfs-nav-avoid-hot?
+  ; Static performance caches (purely derived from Section 2.5 geometry & Step 1 state)
+  room-doors-list
+  all-door-patches
+  indoor-walkable-patches
+  all-walkable-patches
+  outdoor-patches
+  social-walkable-patches
+  exit-crowd-counts
+]
+
+; -----------------------------------------------------------------------------
+; 2. AGENT BREEDS AND STATE VARIABLES (Section 2.4)
+; -----------------------------------------------------------------------------
+breed [ civilians civilian ]
+breed [ perpetrators perpetrator ]
+breed [ police-units police-unit ]
+breed [ fire-units fire-unit ]
+breed [ ems-units ems-unit ]
+
+patches-own [
+  space-type
+  room-id
+  alcove-id
+  exit-id
+  is-indoor?
+  is-walkable?
+  door-locked?
+  door-breached?
+  zone
+  police-cleared?
+  corridor-guarded?
+  cordoned?
+  dist-exit-0
+  dist-exit-1
+  dist-exit-2
+  dist-exit-3
+  dist-ccp
+  dist-shelter
+  dist-perp-actual
+  dist-perp-intel
+  local-crowd
+  ; [Spec Gap: SG-07/SG-11] On-demand 4-neighbor BFS field for arbitrary indoor target navigation
+  ; (perpetrator sound investigation, police waypoints, responder casualty extraction in Map B).
+  dist-nav
+  ; Precomputed static Euclidean distance to nearest exit patch & base architectural color
+  min-exit-euclid-dist
+  base-pcolor
+]
+
+civilians-own [
+  civ-origin
+  health-state
+  survival-timer
+  deterioration-rate
+  ca-treated?
+  full-abcde-treated?
+  triaged?
+  evacuated?
+  at-ccp?
+  in-hospital?
+  preventable-death?
+  injury-tick
+  ca-tick
+  hospital-tick
+  aware?
+  aware-tick
+  reaction-delay
+  action-state
+  known-exits
+  chosen-exit
+  phone-silenced?
+  phone-ring-cooldown
+  called-112?
+  call-112-retry-timer
+  making-nonessential-call?
+  nonessential-call-timer
+  last-seen-perp-patch
+  last-seen-perp-tick
+  rumor-perp-patch
+  hands-empty?
+  police-verified?
+  base-speed
+  helping-target
+  being-helped-by
+  carried-by
+  shelter-target-patch
+  ; [Spec Gap: SG-02] Section 7.5B specifies follow-up 112 reports (>=8 m shift, 20 s cooldown)
+  ; without declaring tracking variables in Section 2.4.
+  last-reported-perp-patch
+  followup-112-cooldown
+  ; [Spec Gap: SG-04] Per-encounter compliance & exterior stop distance (2-5 m) memory so
+  ; 95% vs 35% compliance is evaluated per encounter rather than collapsing via per-tick re-rolls.
+  cordon-checked?
+  order-check-cooldown
+  exterior-stop-dist
+  ; [Spec Gap: SG-13] Responder reservation pointer and CCP FIFO timestamp (for FIFO loading when triage OFF).
+  claimed-by
+  ccp-arrival-tick
+]
+
+perpetrators-own [
+  status
+  health
+  ammo-in-mag
+  mag-size
+  reload-timer
+  move-speed
+  phase
+  target-patch
+  sweep-waypoints
+  breach-timer
+  breaching-door-patch
+  shots-this-tick
+  ; [Spec Gap: SG-07] Tracks unlocked classrooms already checked during current sweep pass.
+  checked-rooms
+]
+
+police-units-own [
+  unit-id
+  pair-id
+  role
+  status
+  health
+  prep-timer
+  id-delay-timer
+  breach-timer
+  first-aid-timer
+  search-waypoints
+  target-patch
+  assigned-casualty
+  move-speed
+  ; [Spec Gap: SG-03] Tracks 5 s search timer to clear false rumor intel (Section 7.9.4).
+  rumor-search-timer
+  ; Tracks active door being breached by this officer.
+  breaching-door-patch
+]
+
+fire-units-own [
+  unit-id
+  team-id
+  role
+  status
+  health
+  carrying-casualty
+  care-timer
+  target-patch
+  move-speed
+  ; [Spec Gap: SG-13] Tracks casualty currently approached/treated prior to pickup.
+  assigned-casualty
+]
+
+ems-units-own [
+  unit-id
+  team-id
+  role
+  status
+  health
+  assigned-casualty
+  carrying-casualty
+  care-timer
+  target-patch
+  move-speed
+]
+
+; =============================================================================
+; 3. INITIALIZATION (Section 5)
+; =============================================================================
+
+to setup
+  clear-all
+
+  ; Step 5.1: Clear & Seed PRNG (NetLogo 7.0.4 Reproducibility)
+  ifelse use-fixed-seed? [
+    set active-seed floor seed-value
+  ] [
+    set active-seed new-seed
+  ]
+  random-seed active-seed
+
+  ; Step 5.2: Initialize Globals
+  set attack-started? false
+  set attack-start-tick -1
+  set perpetrator-neutralized? false
+  set neutralized-tick -1
+  set first-112-tick -1
+  set pdv-confirmed-tick -1
+  set police-dispatch-tick -1
+  set fire-dispatch-tick -1
+  set ems-dispatch-tick -1
+  set police-wave1-arrived? false
+  set police-wave2-arrived? false
+  set fire-arrived? false
+  set ems-wave1-arrived? false
+  set ems-wave2-arrived? false
+  set first-arrival-tick -1
+  set two-agencies-arrived-tick -1
+  set fire-blueprints-shared? false
+  set windshield-report-sent? false
+  set windshield-report-tick -1
+  set joint-command-established? false
+  set medical-direction-active? false
+  set vma-sent? false
+  set vma-sent-tick -1
+  set network-load 0
+  set network-capacity 40
+  set active-112-calls 0
+  set calls-112-connected 0
+  set calls-112-dropped 0
+  set structured-112-count 0
+  set vague-112-count 0
+  set rumor-calls-112 0
+  set pending-112-relays []
+  set intel-perp-patch nobody
+  set intel-perp-tick -999
+  set intel-is-rumor? false
+  set last-bfs-intel-patch nobody
+  set last-bfs-perp-patch nobody
+  set max-bystanders 30
+  set bystanders-spawned 0
+  set bystanders-turned-away 0
+  set ambulances-available 0
+  set ambulance-return-queue []
+  set casualties-treated-ca 0
+  set casualties-at-ccp 0
+  set casualties-in-hospital 0
+  set phone-compromise-events 0
+  set total-shots-fired 0
+  set responder-casualties 0
+  set last-police-visual-tick -999
+  set last-bfs-nav-target nobody
+  set last-bfs-nav-avoid-hot? false
+  set exit-crowd-counts [0 0 0 0]
+
+  ; Step 5.3: Construct University Map (Map A or Map B)
+  build-university-map
+
+  ; Step 5.4: Precompute Static BFS Navigation Fields
+  precompute-static-bfs
+
+  ; Step 5.5: Spawn Initial Indoor Civilians
+  spawn-initial-civilians
+
+  ; Step 5.6: Spawn Single Perpetrator
+  spawn-perpetrator
+
+  ; Step 5.7: Initialize Dynamic Perpetrator BFS & Clock
+  let pp [patch-here] of one-of perpetrators
+  compute-bfs (patch-set pp) "dist-perp-actual" false
+  set last-bfs-perp-patch pp
+
+  update-visuals
+  reset-ticks
+end
+
+; -----------------------------------------------------------------------------
+; Map Construction: Shared Envelope + Map A vs Map B (Section 2.5)
+; -----------------------------------------------------------------------------
+to build-university-map
+  ; 1. Exterior campus default
+  ask patches [
+    set space-type "outdoor"
+    set is-indoor? false
+    set is-walkable? true
+    set zone "cold"
+    set room-id 0
+    set alcove-id 0
+    set exit-id -1
+    set door-locked? false
+    set door-breached? false
+    set police-cleared? false
+    set corridor-guarded? false
+    set cordoned? false
+    set local-crowd 0
+    set dist-exit-0 9999
+    set dist-exit-1 9999
+    set dist-exit-2 9999
+    set dist-exit-3 9999
+    set dist-ccp 9999
+    set dist-shelter 9999
+    set dist-perp-actual 9999
+    set dist-perp-intel 9999
+    set dist-nav 9999
+  ]
+
+  ; 2. Outer building envelope filled with wall (pxcor 10..71, pycor 7..42)
+  ask patches with [pxcor >= 10 and pxcor <= 71 and pycor >= 7 and pycor <= 42] [
+    set space-type "wall"
+    set is-indoor? false
+    set is-walkable? false
+  ]
+
+  ; 3. Big Social Area (pxcor 11..32, pycor 8..41)
+  ask patches with [pxcor >= 11 and pxcor <= 32 and pycor >= 8 and pycor <= 41] [
+    set space-type "social"
+    set is-indoor? true
+    set is-walkable? true
+  ]
+
+  ; Six identical interior cover islands (4 columns + 2 central cafe counters)
+  ask patches with [
+    (pxcor >= 16 and pxcor <= 17 and pycor >= 15 and pycor <= 16) or
+    (pxcor >= 16 and pxcor <= 17 and pycor >= 33 and pycor <= 34) or
+    (pxcor >= 26 and pxcor <= 27 and pycor >= 15 and pycor <= 16) or
+    (pxcor >= 26 and pxcor <= 27 and pycor >= 33 and pycor <= 34) or
+    (pxcor >= 21 and pxcor <= 22 and pycor >= 18 and pycor <= 21) or
+    (pxcor >= 21 and pxcor <= 22 and pycor >= 28 and pycor <= 31)
+  ] [
+    set space-type "cover"
+    set is-indoor? false
+    set is-walkable? false
+  ]
+
+  ; 4. Four Building Exits (10 patches total)
+  ; Exit 0: Main West Entrance (4 m wide)
+  ask patches with [pxcor = 10 and pycor >= 23 and pycor <= 26] [
+    set space-type "exit"
+    set exit-id 0
+    set is-indoor? true
+    set is-walkable? true
+  ]
+  ; Exit 1: North Social Emergency Exit (2 m wide)
+  ask patches with [pxcor >= 20 and pxcor <= 21 and pycor = 42] [
+    set space-type "exit"
+    set exit-id 1
+    set is-indoor? true
+    set is-walkable? true
+  ]
+  ; Exit 2: South Social Emergency Exit (2 m wide)
+  ask patches with [pxcor >= 20 and pxcor <= 21 and pycor = 7] [
+    set space-type "exit"
+    set exit-id 2
+    set is-indoor? true
+    set is-walkable? true
+  ]
+  ; Exit 3: East Corridor Emergency Exit (2 m wide)
+  ask patches with [pxcor = 71 and pycor >= 24 and pycor <= 25] [
+    set space-type "exit"
+    set exit-id 3
+    set is-indoor? true
+    set is-walkable? true
+  ]
+
+  ; 5. Corridor Portal (pxcor = 33, pycor 23..26)
+  ask patches with [pxcor = 33 and pycor >= 23 and pycor <= 26] [
+    set space-type "corridor"
+    set is-indoor? true
+    set is-walkable? true
+  ]
+
+  ; 6. Map A (Straight Corridor) vs Map B (Crooked Corridor + Alcoves)
+  ifelse not use-crooked-corridor? [
+    build-map-a-wing
+  ] [
+    build-map-b-wing
+  ]
+
+  ; Operational key coordinates
+  set exit-patches-list (list
+    (patches with [exit-id = 0])
+    (patches with [exit-id = 1])
+    (patches with [exit-id = 2])
+    (patches with [exit-id = 3])
+  )
+  set ccp-patch patch 4 14
+  set command-patch patch 4 14
+  set staging-south-patch patch 4 14
+  set staging-north-patch patch 4 34
+  set staging-exposed-patch patch 4 24
+
+  ; Cache static patch subsets, room doors, base colors, and outdoor Euclidean exit distances
+  set all-door-patches patches with [space-type = "door"]
+  set indoor-walkable-patches patches with [is-indoor? and is-walkable?]
+  set all-walkable-patches patches with [is-walkable?]
+  set outdoor-patches patches with [space-type = "outdoor"]
+  set social-walkable-patches patches with [space-type = "social"]
+  set room-doors-list (list
+    (all-door-patches with [any? neighbors4 with [room-id = 1]])
+    (all-door-patches with [any? neighbors4 with [room-id = 2]])
+    (all-door-patches with [any? neighbors4 with [room-id = 3]])
+    (all-door-patches with [any? neighbors4 with [room-id = 4]])
+    (all-door-patches with [any? neighbors4 with [room-id = 5]])
+    (all-door-patches with [any? neighbors4 with [room-id = 6]])
+  )
+  let all-exits patches with [space-type = "exit"]
+  ask patches [
+    set min-exit-euclid-dist min [distance myself] of all-exits
+    set base-pcolor 58
+    if space-type = "wall" [ set base-pcolor 0 ]
+    if space-type = "cover" [ set base-pcolor 34 ]
+    if space-type = "social" [ set base-pcolor 9 ]
+    if space-type = "corridor" [ set base-pcolor 7 ]
+    if space-type = "alcove" [ set base-pcolor 88 ]
+    if space-type = "room" [ set base-pcolor 48 ]
+    if space-type = "door" [ set base-pcolor 25 ]
+    if space-type = "exit" [ set base-pcolor 65 ]
+    if self = ccp-patch [ set base-pcolor 67 ]
+    set pcolor base-pcolor
+  ]
+end
+
+to build-map-a-wing
+  ; Straight Corridor (pxcor 34..70, pycor 23..26)
+  ask patches with [pxcor >= 34 and pxcor <= 70 and pycor >= 23 and pycor <= 26] [
+    set space-type "corridor"
+    set is-indoor? true
+    set is-walkable? true
+  ]
+
+  ; 6 Classrooms and 6 Doors
+  carve-room 34 44 28 36 1
+  carve-door 38 39 27 27
+
+  carve-room 46 57 28 36 2
+  carve-door 51 52 27 27
+
+  carve-room 59 69 28 36 3
+  carve-door 63 64 27 27
+
+  carve-room 34 44 13 21 4
+  carve-door 38 39 22 22
+
+  carve-room 46 57 13 21 5
+  carve-door 51 52 22 22
+
+  carve-room 59 69 13 21 6
+  carve-door 63 64 22 22
+end
+
+to build-map-b-wing
+  ; Crooked Corridor (7 contiguous 4 m wide segments)
+  ask patches with [
+    (pxcor >= 34 and pxcor <= 43 and pycor >= 23 and pycor <= 26) or
+    (pxcor >= 40 and pxcor <= 43 and pycor >= 27 and pycor <= 32) or
+    (pxcor >= 44 and pxcor <= 56 and pycor >= 29 and pycor <= 32) or
+    (pxcor >= 53 and pxcor <= 56 and pycor >= 17 and pycor <= 28) or
+    (pxcor >= 57 and pxcor <= 66 and pycor >= 17 and pycor <= 20) or
+    (pxcor >= 63 and pxcor <= 66 and pycor >= 21 and pycor <= 26) or
+    (pxcor >= 67 and pxcor <= 70 and pycor >= 23 and pycor <= 26)
+  ] [
+    set space-type "corridor"
+    set is-indoor? true
+    set is-walkable? true
+  ]
+
+  ; 4 Recessed Alcoves (6 m^2 each)
+  carve-alcove 35 37 21 22 1
+  carve-alcove 45 47 33 34 2
+  carve-alcove 51 52 23 25 3
+  carve-alcove 59 61 15 16 4
+
+  ; 6 Classrooms and 6 Doors
+  carve-room 34 38 28 41 1
+  carve-door 39 39 30 31
+
+  carve-room 49 58 34 41 2
+  carve-door 51 52 33 33
+
+  carve-room 60 70 28 37 3
+  carve-door 64 65 27 27
+
+  carve-room 40 49 11 21 4
+  carve-door 41 42 22 22
+
+  carve-room 51 57 8 15 5
+  carve-door 54 55 16 16
+
+  carve-room 63 70 8 15 6
+  carve-door 64 65 16 16
+end
+
+to carve-room [x1 x2 y1 y2 rid]
+  ask patches with [pxcor >= x1 and pxcor <= x2 and pycor >= y1 and pycor <= y2] [
+    set space-type "room"
+    set room-id rid
+    set is-indoor? true
+    set is-walkable? true
+  ]
+end
+
+to carve-door [x1 x2 y1 y2]
+  ask patches with [pxcor >= x1 and pxcor <= x2 and pycor >= y1 and pycor <= y2] [
+    set space-type "door"
+    set is-indoor? true
+    set is-walkable? true
+    set door-locked? false
+    set door-breached? false
+  ]
+end
+
+to carve-alcove [x1 x2 y1 y2 aid]
+  ask patches with [pxcor >= x1 and pxcor <= x2 and pycor >= y1 and pycor <= y2] [
+    set space-type "alcove"
+    set alcove-id aid
+    set is-indoor? true
+    set is-walkable? true
+  ]
+end
+
+to precompute-static-bfs
+  compute-bfs (item 0 exit-patches-list) "dist-exit-0" false
+  compute-bfs (item 1 exit-patches-list) "dist-exit-1" false
+  compute-bfs (item 2 exit-patches-list) "dist-exit-2" false
+  compute-bfs (item 3 exit-patches-list) "dist-exit-3" false
+  compute-bfs (patch-set ccp-patch) "dist-ccp" false
+  let shelter-seeds patches with [
+    space-type = "alcove" or
+    space-type = "room" or
+    (space-type = "social" and any? neighbors4 with [space-type = "cover"])
+  ]
+  compute-bfs shelter-seeds "dist-shelter" false
+end
+
+to spawn-initial-civilians
+  let n-social round (0.60 * num-civilians)
+  let n-corr round (0.15 * num-civilians)
+  let n-rooms num-civilians - n-social - n-corr
+
+  ; 60% in Big Social Area
+  let social-patches patches with [space-type = "social"]
+  create-civilians n-social [
+    move-to one-of social-patches
+    init-civilian-vars "indoor"
+  ]
+
+  ; 15% in Corridor or Alcoves
+  let corr-patches patches with [space-type = "corridor" or space-type = "alcove"]
+  create-civilians n-corr [
+    move-to one-of corr-patches
+    init-civilian-vars "indoor"
+  ]
+
+  ; 25% distributed evenly across 6 classrooms (room-id 1..6)
+  let base-per-room floor (n-rooms / 6)
+  let rem n-rooms mod 6
+  let rid 1
+  while [rid <= 6] [
+    let cnt base-per-room + (ifelse-value (rid <= rem) [1] [0])
+    let rpatches patches with [space-type = "room" and room-id = rid]
+    create-civilians cnt [
+      move-to one-of rpatches
+      init-civilian-vars "indoor"
+    ]
+    set rid rid + 1
+  ]
+end
+
+to init-civilian-vars [origin-type]
+  set shape "person"
+  set size 1.0
+  set civ-origin origin-type
+  set health-state "uninjured"
+  set survival-timer -1
+  set deterioration-rate 0
+  set ca-treated? false
+  set full-abcde-treated? false
+  set triaged? false
+  set evacuated? false
+  set at-ccp? false
+  set in-hospital? false
+  set preventable-death? false
+  set injury-tick -1
+  set ca-tick -1
+  set hospital-tick -1
+  set aware? false
+  set aware-tick -1
+  set action-state "normal"
+  set chosen-exit -1
+  set called-112? false
+  set call-112-retry-timer 0
+  set making-nonessential-call? false
+  set nonessential-call-timer 0
+  set phone-silenced? false
+  set phone-ring-cooldown 0
+  set last-seen-perp-patch nobody
+  set last-seen-perp-tick -999
+  set rumor-perp-patch nobody
+  set police-verified? false
+  set helping-target nobody
+  set being-helped-by nobody
+  set carried-by nobody
+  set shelter-target-patch nobody
+  set base-speed 2.6 + random-float 1.0
+  set known-exits ifelse-value civ-know-emergency-exits? [[0 1 2 3]] [[0]]
+  set hands-empty? ifelse-value civ-empty-hands-for-police? [true] [random-float 1.0 < 0.30]
+  set reaction-delay ifelse-value civ-immediate-action? [0] [5 + random 11]
+  set last-reported-perp-patch nobody
+  set followup-112-cooldown 0
+  set cordon-checked? false
+  set order-check-cooldown 0
+  set exterior-stop-dist 2.0 + random-float 3.0
+  set claimed-by nobody
+  set ccp-arrival-tick -1
+end
+
+to spawn-perpetrator
+  create-perpetrators 1 [
+    set shape "person"
+    set size 1.5
+    set color red
+    move-to patch 4 24
+    set heading 90
+    set status "approaching"
+    set health 100
+    set ammo-in-mag 30
+    set mag-size 30
+    set reload-timer 0
+    set move-speed 1.6
+    set phase "approach"
+    set target-patch patch 10 24
+    set breach-timer 0
+    set breaching-door-patch nobody
+    set shots-this-tick 0
+    set checked-rooms []
+    set sweep-waypoints build-perp-waypoints
+  ]
+end
+
+to-report build-perp-waypoints
+  let social-wps (list
+    patch 15 24
+    patch 18 35
+    patch 28 35
+    patch 28 14
+    patch 18 14
+    patch 33 24
+  )
+  let corr-wps ifelse-value (not use-crooked-corridor?) [
+    (list patch 42 24 patch 52 24 patch 62 24 patch 69 24)
+  ] [
+    (list patch 41 24 patch 41 30 patch 54 30 patch 54 18 patch 64 18 patch 64 24 patch 69 24)
+  ]
+  report sentence social-wps corr-wps
+end
+
+to-report build-police-waypoints
+  let base-wps build-perp-waypoints
+  let extra-wps ifelse-value (not use-crooked-corridor?) [
+    (list patch 38 27 patch 51 27 patch 63 27 patch 38 22 patch 51 22 patch 63 22)
+  ] [
+    (list
+      patch 36 22 patch 39 30 patch 46 33 patch 51 33
+      patch 52 24 patch 41 22 patch 54 16 patch 60 16
+      patch 64 27 patch 64 16
+    )
+  ]
+  report sentence base-wps extra-wps
+end
+
+; =============================================================================
+; 4. MAIN 14-STEP SIMULATION LOOP (Section 3)
+; =============================================================================
+
+to go
+  if check-stop-condition? [ stop ]
+
+  ; Step 1: Update crowd density & dynamic BFS distance fields
+  update-crowd-and-bfs
+
+  ; Step 2: Spawn late-arriving outdoor bystanders
+  spawn-bystanders
+
+  ; Step 3: Update cellular network, 112 relays, SOS Alarm indexing & VMA
+  update-network-and-sos
+
+  ; Step 4: Spawn scheduled responder waves & return ambulances
+  spawn-responders
+
+  ; Step 5: Update dynamic Hot/Warm/Cold zones & joint command flags
+  update-zones-and-command
+
+  ; Step 6: Step perpetrator
+  step-perpetrator
+
+  ; Step 7: Step civilian sensing, 112 calls, rumors & phone compromises
+  step-civilian-sensing
+
+  ; Step 8: Step civilian tactical protective actions
+  step-civilian-actions
+
+  ; Step 9: Step police tactical response
+  step-police
+
+  ; Step 10: Step fire & rescue response
+  step-fire
+
+  ; Step 11: Step EMS triage, care & ambulance transport
+  step-ems
+
+  ; Step 12: Step casualty trauma physiology
+  step-casualty-physiology
+
+  ; Step 13: Update visuals, metrics & advance clock
+  update-visuals-and-metrics
+
+  ; Step 14: Check termination condition
+  if check-stop-condition? [ stop ]
+end
+
+; =============================================================================
+; 5. SPATIAL HELPERS: LoS, ACOUSTICS, BFS & CORNER-SAFE MOVEMENT (Sec 7.1-7.2)
+; =============================================================================
+
+to-report clamp [x lo hi]
+  report min (list hi (max (list lo x)))
+end
+
+to-report dist-to-exit-id [eid]
+  if eid = 0 [ report dist-exit-0 ]
+  if eid = 1 [ report dist-exit-1 ]
+  if eid = 2 [ report dist-exit-2 ]
+  report dist-exit-3
+end
+
+; Section 7.1A: Ray-casted line of sight (0.25 m step, max 35 m)
+to-report has-los? [p1 p2]
+  if p1 = nobody or p2 = nobody [ report false ]
+  let d [distance p2] of p1
+  if d > 35.0 [ report false ]
+  if d <= 1.0 [ report true ]
+  let x1 [pxcor] of p1
+  let y1 [pycor] of p1
+  let delta-x ([pxcor] of p2) - x1
+  let delta-y ([pycor] of p2) - y1
+  let n-steps ceiling (d / 0.25)
+  let i 1
+  while [i < n-steps] [
+    let frac i / n-steps
+    let tp patch (round (x1 + delta-x * frac)) (round (y1 + delta-y * frac))
+    if tp != nobody and tp != p1 and tp != p2 [
+      let sp-type [space-type] of tp
+      if sp-type = "wall" or sp-type = "cover" or (sp-type = "door" and [door-locked?] of tp) [
+        report false
+      ]
+    ]
+    set i i + 1
+  ]
+  report true
+end
+
+; Section 7.1B: Acoustic wall-count approximation (0.5 m step)
+to-report wall-count-between [p1 p2]
+  if p1 = nobody or p2 = nobody [ report 99 ]
+  let d [distance p2] of p1
+  if d <= 1.0 [ report 0 ]
+  let x1 [pxcor] of p1
+  let y1 [pycor] of p1
+  let delta-x ([pxcor] of p2) - x1
+  let delta-y ([pycor] of p2) - y1
+  let n-steps ceiling (d / 0.5)
+  let wcount 0
+  let in-wall? false
+  let i 1
+  while [i < n-steps] [
+    let frac i / n-steps
+    let tp patch (round (x1 + delta-x * frac)) (round (y1 + delta-y * frac))
+    if tp != nobody and tp != p1 and tp != p2 [
+      let blocked? ([space-type] of tp = "wall") or ([space-type] of tp = "door" and [door-locked?] of tp)
+      ifelse blocked? [
+        if not in-wall? [
+          set wcount wcount + 1
+          set in-wall? true
+          if wcount >= 2 [ report 2 ]
+        ]
+      ] [
+        set in-wall? false
+      ]
+    ]
+    set i i + 1
+  ]
+  report wcount
+end
+
+to-report gunshot-audible? [p1 p2]
+  if p1 = nobody or p2 = nobody [ report false ]
+  if ([is-indoor?] of p1) and ([is-indoor?] of p2) [ report true ]
+  report ([distance p2] of p1) <= 45.0
+end
+
+to-report verbal-audible? [p1 p2]
+  if p1 = nobody or p2 = nobody [ report false ]
+  let d [distance p2] of p1
+  if d > 8.0 [ report false ]
+  let wc wall-count-between p1 p2
+  report (wc = 0 and d <= 8.0) or (wc = 1 and d <= 4.0)
+end
+
+to-report phone-audible? [p1 p2]
+  if p1 = nobody or p2 = nobody [ report false ]
+  let d [distance p2] of p1
+  if d > 12.0 [ report false ]
+  let wc wall-count-between p1 p2
+  report (wc = 0 and d <= 12.0) or (wc = 1 and d <= 8.0)
+end
+
+; Section 7.1C: Exact 4-neighbor (neighbors4) BFS distance field
+; Uses wave-frontier patch-sets (mathematically identical to FIFO queue BFS, O(N) speed).
+to compute-bfs [seed-patches field-name avoid-hot?]
+  if field-name = "dist-exit-0" [
+    ask patches [ set dist-exit-0 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-exit-0 dist ]
+      set dist dist + 1
+      set frontier (patch-set [neighbors4 with [is-walkable? and dist-exit-0 > dist]] of frontier)
+    ]
+    stop
+  ]
+  if field-name = "dist-exit-1" [
+    ask patches [ set dist-exit-1 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-exit-1 dist ]
+      set dist dist + 1
+      set frontier (patch-set [neighbors4 with [is-walkable? and dist-exit-1 > dist]] of frontier)
+    ]
+    stop
+  ]
+  if field-name = "dist-exit-2" [
+    ask patches [ set dist-exit-2 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-exit-2 dist ]
+      set dist dist + 1
+      set frontier (patch-set [neighbors4 with [is-walkable? and dist-exit-2 > dist]] of frontier)
+    ]
+    stop
+  ]
+  if field-name = "dist-exit-3" [
+    ask patches [ set dist-exit-3 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-exit-3 dist ]
+      set dist dist + 1
+      set frontier (patch-set [neighbors4 with [is-walkable? and dist-exit-3 > dist]] of frontier)
+    ]
+    stop
+  ]
+  if field-name = "dist-ccp" [
+    ask patches [ set dist-ccp 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-ccp dist ]
+      set dist dist + 1
+      set frontier (patch-set [neighbors4 with [is-walkable? and dist-ccp > dist]] of frontier)
+    ]
+    stop
+  ]
+  if field-name = "dist-shelter" [
+    ask patches [ set dist-shelter 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-shelter dist ]
+      set dist dist + 1
+      set frontier (patch-set [neighbors4 with [is-walkable? and dist-shelter > dist]] of frontier)
+    ]
+    stop
+  ]
+  if field-name = "dist-perp-actual" [
+    ask patches [ set dist-perp-actual 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-perp-actual dist ]
+      set dist dist + 1
+      set frontier (patch-set [neighbors4 with [is-walkable? and dist-perp-actual > dist]] of frontier)
+    ]
+    stop
+  ]
+  if field-name = "dist-perp-intel" [
+    ask patches [ set dist-perp-intel 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-perp-intel dist ]
+      set dist dist + 1
+      set frontier (patch-set [neighbors4 with [is-walkable? and dist-perp-intel > dist]] of frontier)
+    ]
+    stop
+  ]
+  if field-name = "dist-nav" [
+    ask all-walkable-patches [ set dist-nav 9999 ]
+    let dist 0
+    let frontier seed-patches with [is-walkable?]
+    while [any? frontier] [
+      ask frontier [ set dist-nav dist ]
+      set dist dist + 1
+      ifelse avoid-hot? [
+        set frontier (patch-set [neighbors4 with [is-walkable? and zone != "hot" and dist-nav > dist]] of frontier)
+      ] [
+        set frontier (patch-set [neighbors4 with [is-walkable? and dist-nav > dist]] of frontier)
+      ]
+    ]
+    stop
+  ]
+end
+
+to ensure-nav-bfs [target-p avoid-hot?]
+  if target-p = nobody [ stop ]
+  if last-bfs-nav-target != target-p or last-bfs-nav-avoid-hot? != avoid-hot? [
+    compute-bfs (patch-set target-p) "dist-nav" avoid-hot?
+    set last-bfs-nav-target target-p
+    set last-bfs-nav-avoid-hot? avoid-hot?
+  ]
+end
+
+; Section 7.2: Crowd congestion speed factor
+to-report crowd-factor
+  let c [local-crowd] of patch-here
+  report max (list 0.35 (1.0 - 0.08 * max (list 0 (c - 2))))
+end
+
+; Helper: checks whether moving from current patch to cand-p is walkable & corner-safe
+to-report can-step-to-patch? [cand-p can-pass-locked? avoid-hot?]
+  if cand-p = nobody [ report false ]
+  if not [is-walkable?] of cand-p [ report false ]
+  if (not can-pass-locked?) and ([door-locked?] of cand-p) [ report false ]
+  if avoid-hot? and ([zone] of cand-p = "hot") and ([zone] of patch-here != "hot") [ report false ]
+  if cand-p != patch-here [
+    let delta-x ([pxcor] of cand-p) - pxcor
+    let delta-y ([pycor] of cand-p) - pycor
+    if abs delta-x = 1 and abs delta-y = 1 [
+      let p-orth1 patch (pxcor + delta-x) pycor
+      let p-orth2 patch pxcor (pycor + delta-y)
+      if p-orth1 = nobody or p-orth2 = nobody [ report false ]
+      if (not [is-walkable?] of p-orth1) or (not [is-walkable?] of p-orth2) [ report false ]
+      if (not can-pass-locked?) and (([door-locked?] of p-orth1) or ([door-locked?] of p-orth2)) [ report false ]
+    ]
+  ]
+  report true
+end
+
+; Section 7.2: Corner-safe movement toward arbitrary target patch (uses LoS or dist-nav BFS)
+to move-toward-patch [target-p step-dist can-pass-locked? avoid-hot?]
+  if target-p = nobody or step-dist <= 0 [ stop ]
+  let use-los? (has-los? patch-here target-p) and (not avoid-hot?)
+  if not use-los? [
+    ensure-nav-bfs target-p avoid-hot?
+  ]
+  let k ceiling (step-dist / 0.5)
+  if k < 1 [ set k 1 ]
+  let ds step-dist / k
+  repeat k [
+    if distance target-p <= 0.15 [ stop ]
+    let next-p nobody
+    ifelse (has-los? patch-here target-p) and (not avoid-hot?) [
+      set next-p target-p
+    ] [
+      let nbs neighbors4 with [is-walkable? and (can-pass-locked? or not door-locked?) and (not avoid-hot? or zone != "hot") and dist-nav < 9999]
+      ifelse any? nbs [
+        set next-p min-one-of nbs [dist-nav + random-float 0.01]
+      ] [
+        let nbs2 neighbors4 with [is-walkable? and (can-pass-locked? or not door-locked?) and (not avoid-hot? or zone != "hot")]
+        if any? nbs2 [
+          set next-p min-one-of nbs2 [distance target-p]
+        ]
+      ]
+    ]
+    if next-p = nobody [ stop ]
+    execute-corner-safe-substep next-p ds can-pass-locked? avoid-hot?
+  ]
+end
+
+; Section 7.2: Corner-safe movement along a precomputed BFS distance field
+to move-along-bfs-field [field-name step-dist can-pass-locked? use-crowd-penalty? avoid-hot?]
+  if step-dist <= 0 [ stop ]
+  let k ceiling (step-dist / 0.5)
+  if k < 1 [ set k 1 ]
+  let ds step-dist / k
+  repeat k [
+    let cur-val bfs-field-val patch-here field-name
+    let nbs neighbors4 with [
+      is-walkable? and
+      (can-pass-locked? or not door-locked?) and
+      (not avoid-hot? or zone != "hot") and
+      (bfs-field-val self field-name < 9999)
+    ]
+    if not any? nbs [ stop ]
+    let non-worse nbs with [bfs-field-val self field-name <= cur-val]
+    if any? non-worse [ set nbs non-worse ]
+    let next-p nobody
+    ifelse use-crowd-penalty? [
+      set next-p min-one-of nbs [(bfs-field-val self field-name) + 0.6 * local-crowd + random-float 0.01]
+    ] [
+      set next-p min-one-of nbs [(bfs-field-val self field-name) + random-float 0.01]
+    ]
+    if next-p = nobody [ stop ]
+    execute-corner-safe-substep next-p ds can-pass-locked? avoid-hot?
+  ]
+end
+
+to-report bfs-field-val [p field-name]
+  if field-name = "dist-exit-0" [ report [dist-exit-0] of p ]
+  if field-name = "dist-exit-1" [ report [dist-exit-1] of p ]
+  if field-name = "dist-exit-2" [ report [dist-exit-2] of p ]
+  if field-name = "dist-exit-3" [ report [dist-exit-3] of p ]
+  if field-name = "dist-ccp" [ report [dist-ccp] of p ]
+  if field-name = "dist-shelter" [ report [dist-shelter] of p ]
+  if field-name = "dist-perp-actual" [ report [dist-perp-actual] of p ]
+  if field-name = "dist-perp-intel" [ report [dist-perp-intel] of p ]
+  report [dist-nav] of p
+end
+
+to execute-corner-safe-substep [next-p ds can-pass-locked? avoid-hot?]
+  if next-p = nobody [ stop ]
+  let d distance next-p
+  if d <= 0.01 [ stop ]
+  let step-len min (list ds d)
+  let ang towards next-p
+  let nx xcor + step-len * sin ang
+  let ny ycor + step-len * cos ang
+  if nx >= (min-pxcor - 0.45) and nx <= (max-pxcor + 0.45) and ny >= (min-pycor - 0.45) and ny <= (max-pycor + 0.45) [
+    let cand-p patch nx ny
+    if can-step-to-patch? cand-p can-pass-locked? avoid-hot? [
+      set heading ang
+      setxy nx ny
+      stop
+    ]
+  ]
+  ; Fallback: step toward best passable orthogonal neighbor
+  let nbs neighbors4 with [is-walkable? and (can-pass-locked? or not door-locked?) and (not avoid-hot? or zone != "hot")]
+  if any? nbs [
+    let best-nb min-one-of nbs [distance next-p]
+    if best-nb != nobody and distance best-nb > 0.01 [
+      let ang2 towards best-nb
+      let sl2 min (list ds (distance best-nb))
+      let nx2 xcor + sl2 * sin ang2
+      let ny2 ycor + sl2 * cos ang2
+      if nx2 >= (min-pxcor - 0.45) and nx2 <= (max-pxcor + 0.45) and ny2 >= (min-pycor - 0.45) and ny2 <= (max-pycor + 0.45) [
+        let cand-p2 patch nx2 ny2
+        if can-step-to-patch? cand-p2 can-pass-locked? avoid-hot? [
+          set heading ang2
+          setxy nx2 ny2
+        ]
+      ]
+    ]
+  ]
+end
+
+; Helper: find door patches belonging to classroom rid (O(1) cached lookup)
+to-report room-door-patches [rid]
+  if rid >= 1 and rid <= 6 [
+    report item (rid - 1) room-doors-list
+  ]
+  report no-patches
+end
+
+; Helper: find room-id associated with a door patch
+to-report door-room-id [dp]
+  let rnb one-of ([neighbors4 with [room-id > 0]] of dp)
+  ifelse rnb != nobody [ report [room-id] of rnb ] [ report 0 ]
+end
+
+; Helper: clean pointer release when casualty dies
+to release-on-casualty-death [civ]
+  let h [being-helped-by] of civ
+  if h != nobody and is-civilian? h [
+    ask h [
+      if helping-target = civ [
+        set helping-target nobody
+        if action-state = "helping" [ set action-state "fleeing" ]
+      ]
+    ]
+  ]
+  let carrier [carried-by] of civ
+  if carrier != nobody [
+    if is-fire-unit? carrier [
+      ask carrier [
+        if carrying-casualty = civ [
+          set carrying-casualty nobody
+          set assigned-casualty nobody
+          set status "staging"
+        ]
+      ]
+    ]
+    if is-ems-unit? carrier [
+      ask carrier [
+        if carrying-casualty = civ [
+          set carrying-casualty nobody
+          set assigned-casualty nobody
+          set status "staging"
+        ]
+      ]
+    ]
+  ]
+  let claimer [claimed-by] of civ
+  if claimer != nobody [
+    if is-fire-unit? claimer [
+      ask claimer [
+        if assigned-casualty = civ [
+          set assigned-casualty nobody
+          if status = "moving-to-casualty" or status = "treating-ca" [
+            set care-timer 0
+            set status "staging"
+          ]
+        ]
+      ]
+    ]
+    if is-ems-unit? claimer [
+      ask claimer [
+        if assigned-casualty = civ [
+          set assigned-casualty nobody
+          if status = "moving-to-casualty" or status = "treating" or status = "triaging" [
+            set care-timer 0
+            set status "staging"
+          ]
+        ]
+      ]
+    ]
+    if is-police-unit? claimer [
+      ask claimer [
+        if assigned-casualty = civ [
+          set assigned-casualty nobody
+          set first-aid-timer 0
+        ]
+      ]
+    ]
+  ]
+  ask civ [
+    set being-helped-by nobody
+    set carried-by nobody
+    set claimed-by nobody
+    if helping-target != nobody [
+      ask helping-target [ if being-helped-by = civ [ set being-helped-by nobody ] ]
+      set helping-target nobody
+    ]
+  ]
+end
+
+; Helper: clean release when responder becomes incapacitated
+to release-responder-pointers [resp]
+  if is-fire-unit? resp [
+    let cc [carrying-casualty] of resp
+    if cc != nobody [
+      ask cc [
+        set carried-by nobody
+        set claimed-by nobody
+        if health-state != "deceased" [ set action-state "waiting-rescue" ]
+      ]
+      ask resp [ set carrying-casualty nobody ]
+    ]
+    let ac [assigned-casualty] of resp
+    if ac != nobody [
+      ask ac [ if claimed-by = resp [ set claimed-by nobody ] ]
+      ask resp [ set assigned-casualty nobody ]
+    ]
+  ]
+  if is-ems-unit? resp [
+    let cc [carrying-casualty] of resp
+    if cc != nobody [
+      ask cc [
+        set carried-by nobody
+        set claimed-by nobody
+        if health-state != "deceased" [ set action-state "waiting-rescue" ]
+      ]
+      ask resp [ set carrying-casualty nobody ]
+    ]
+    let ac [assigned-casualty] of resp
+    if ac != nobody [
+      ask ac [ if claimed-by = resp [ set claimed-by nobody ] ]
+      ask resp [ set assigned-casualty nobody ]
+    ]
+  ]
+  if is-police-unit? resp [
+    let ac [assigned-casualty] of resp
+    if ac != nobody [
+      ask ac [ if claimed-by = resp [ set claimed-by nobody ] ]
+      ask resp [ set assigned-casualty nobody ]
+    ]
+  ]
+end
+
+; =============================================================================
+; 6. STEP 1 — UPDATE CROWD DENSITY & DYNAMIC BFS (Section 3, Step 1)
+; =============================================================================
+
+to update-crowd-and-bfs
+  ; Reset local-crowd and accumulate standing/moving alive civilians across 8 Moore neighbors + self
+  ask patches [ set local-crowd 0 ]
+  ask civilians with [
+    health-state != "deceased" and
+    health-state != "red" and
+    not in-hospital? and
+    action-state != "hidden" and
+    action-state != "being-carried" and
+    action-state != "waiting-rescue"
+  ] [
+    ask patch-here [ set local-crowd local-crowd + 1 ]
+    ask neighbors [ set local-crowd local-crowd + 1 ]
+  ]
+
+  ; Refresh dist-perp-actual if perpetrator moved >= 2 m
+  let perp one-of perpetrators
+  if perp != nobody and [status] of perp != "neutralized" [
+    let pp [patch-here] of perp
+    if last-bfs-perp-patch = nobody or ([distance last-bfs-perp-patch] of pp >= 2.0) [
+      compute-bfs (patch-set pp) "dist-perp-actual" false
+      set last-bfs-perp-patch pp
+    ]
+  ]
+
+  ; Refresh dist-perp-intel if intel-perp-patch changed
+  if intel-perp-patch != nobody and intel-perp-patch != last-bfs-intel-patch [
+    compute-bfs (patch-set intel-perp-patch) "dist-perp-intel" false
+    set last-bfs-intel-patch intel-perp-patch
+  ]
+
+  ; Precompute exit crowd counts within 4 m of each exit (used by evaluate-best-exit)
+  let ec0 count civilians with [health-state != "deceased" and not in-hospital? and min [distance myself] of (item 0 exit-patches-list) <= 4.0]
+  let ec1 count civilians with [health-state != "deceased" and not in-hospital? and min [distance myself] of (item 1 exit-patches-list) <= 4.0]
+  let ec2 count civilians with [health-state != "deceased" and not in-hospital? and min [distance myself] of (item 2 exit-patches-list) <= 4.0]
+  let ec3 count civilians with [health-state != "deceased" and not in-hospital? and min [distance myself] of (item 3 exit-patches-list) <= 4.0]
+  set exit-crowd-counts (list ec0 ec1 ec2 ec3)
+
+  ; Invalidate per-tick nav BFS cache when zones may change
+  set last-bfs-nav-target nobody
+end
+
+; =============================================================================
+; 7. STEP 2 — SPAWN LATE-ARRIVING BYSTANDERS (Section 3, Step 2 & Sec 2.5)
+; =============================================================================
+
+to spawn-bystanders
+  if bystanders-spawned >= max-bystanders [ stop ]
+  if random-float 1.0 < bystander-arrival-rate [
+    let spawn-candidates patches with [
+      (pxcor = 0 and pycor >= 10 and pycor <= 38) or
+      (pycor = 49 and pxcor >= 12 and pxcor <= 30) or
+      (pycor = 0 and pxcor >= 12 and pxcor <= 30)
+    ]
+    let sp one-of spawn-candidates
+    if sp != nobody [
+      create-civilians 1 [
+        move-to sp
+        init-civilian-vars "bystander"
+      ]
+      set bystanders-spawned bystanders-spawned + 1
+    ]
+  ]
+end
+
+; =============================================================================
+; 8. STEP 3 — CELLULAR NETWORK, 112 RELAYS, SOS ALARM & VMA (Section 7.5)
+; =============================================================================
+
+to update-network-and-sos
+  ; Reset per-tick active 112 calls (Section 2.2D)
+  set active-112-calls 0
+
+  ; Decrement active non-essential personal call timers (Section 7.5A)
+  ask civilians with [making-nonessential-call?] [
+    set nonessential-call-timer nonessential-call-timer - 1
+    if nonessential-call-timer <= 0 [
+      set making-nonessential-call? false
+      set nonessential-call-timer 0
+    ]
+  ]
+  set network-load (count civilians with [making-nonessential-call?]) + active-112-calls
+
+  ; Process queued 5 s live 112 relays to Police via Rakel (Section 7.5E)
+  if not empty? pending-112-relays [
+    let remaining []
+    foreach pending-112-relays [ entry ->
+      let deliv-tick item 0 entry
+      let sight-p item 1 entry
+      let is-rum? item 2 entry
+      ifelse deliv-tick <= ticks [
+        ; Direct police visual contact within last 5 s takes priority over 112/rumors
+        if (ticks - last-police-visual-tick) > 5 [
+          set intel-perp-patch sight-p
+          set intel-perp-tick ticks
+          set intel-is-rumor? is-rum?
+        ]
+      ] [
+        set remaining lput entry remaining
+      ]
+    ]
+    set pending-112-relays remaining
+  ]
+
+  ; SOS Alarm PDV Indexing & Agency Dispatch (Section 7.5C)
+  ifelse auth-prio-dispatch-all-agencies? [
+    if pdv-confirmed-tick = -1 and (structured-112-count >= 1 or vague-112-count >= 2) [
+      set pdv-confirmed-tick ticks
+      set police-dispatch-tick ticks + 10
+      set fire-dispatch-tick ticks + 15
+      set ems-dispatch-tick ticks + 15
+    ]
+  ] [
+    ; Mis-indexed as routine assault initially unless >= 4 structured calls
+    if police-dispatch-tick = -1 and calls-112-connected >= 1 [
+      ifelse structured-112-count >= 4 [
+        set pdv-confirmed-tick ticks
+        set police-dispatch-tick ticks + 10
+        set fire-dispatch-tick ticks + 15
+        set ems-dispatch-tick ticks + 15
+      ] [
+        set police-dispatch-tick ticks + 55
+        set ems-dispatch-tick ticks + 55
+      ]
+    ]
+    if pdv-confirmed-tick = -1 and structured-112-count >= 4 [
+      set pdv-confirmed-tick ticks
+      if fire-dispatch-tick = -1 [ set fire-dispatch-tick ticks + 15 ]
+    ]
+  ]
+
+  ; Initialize building-only intel if live 112 relay is OFF (Section 7.5E)
+  if (not auth-relay-live-112-updates?) and police-dispatch-tick != -1 and ticks >= police-dispatch-tick and intel-perp-patch = nobody [
+    set intel-perp-patch patch 10 24
+    set intel-perp-tick ticks
+    set intel-is-rumor? false
+  ]
+
+  ; VMA / SMS public alert timer (+60 s after PDV confirmation, Section 2.2C & 7.3.1)
+  if auth-cordon-and-vma-warning? and pdv-confirmed-tick != -1 and (not vma-sent?) [
+    if vma-sent-tick = -1 [
+      set vma-sent-tick pdv-confirmed-tick + 60
+    ]
+    if ticks >= vma-sent-tick [
+      set vma-sent? true
+    ]
+  ]
+end
+
+; =============================================================================
+; 9. STEP 4 — SPAWN RESPONDER WAVES & RETURN AMBULANCES (Section 7.5D & 7.9-10)
+; =============================================================================
+
+to spawn-responders
+  let spawn-p ifelse-value auth-safe-approach-and-security? [patch 0 14] [patch 0 24]
+  let stage-p ifelse-value auth-safe-approach-and-security? [staging-south-patch] [staging-exposed-patch]
+
+  ; Police Wave 1: 2 officers (Pair 1) at police-dispatch-tick + 120 s
+  if (not police-wave1-arrived?) and police-dispatch-tick != -1 and ticks >= (police-dispatch-tick + 120) [
+    set police-wave1-arrived? true
+    if first-arrival-tick = -1 [ set first-arrival-tick ticks ]
+    let uid 1
+    while [uid <= 2] [
+      create-police-units 1 [
+        set shape "person police"
+        set size 1.4
+        set color blue - 2
+        move-to spawn-p
+        set unit-id uid
+        set pair-id 1
+        set role "entry"
+        set health 100
+        set prep-timer ifelse-value auth-immediate-police-entry? [10] [180]
+        set status ifelse-value auth-immediate-police-entry? ["staging"] ["waiting-freeze"]
+        set id-delay-timer 0
+        set breach-timer 0
+        set first-aid-timer 0
+        set search-waypoints build-police-waypoints
+        set target-patch stage-p
+        set assigned-casualty nobody
+        set move-speed 2.2
+        set rumor-search-timer 0
+        set breaching-door-patch nobody
+      ]
+      set uid uid + 1
+    ]
+  ]
+
+  ; Police Wave 2: 4 officers (Pairs 2-3) at police-dispatch-tick + 270 s
+  if (not police-wave2-arrived?) and police-dispatch-tick != -1 and ticks >= (police-dispatch-tick + 270) [
+    set police-wave2-arrived? true
+    ; [Spec Gap: SG-10] When auth-immediate-police-entry? = false, hold Wave 2 entry until Wave 1's 180 s freeze ends.
+    let w2-prep ifelse-value auth-immediate-police-entry? [10] [max (list 10 ((police-dispatch-tick + 300) - ticks))]
+    let uid 3
+    while [uid <= 6] [
+      create-police-units 1 [
+        set shape "person police"
+        set size 1.4
+        set color blue - 2
+        move-to spawn-p
+        set unit-id uid
+        set pair-id ifelse-value (uid <= 4) [2] [3]
+        ifelse uid <= 4 [
+          set role "entry"
+        ] [
+          ifelse uid = 5 [
+            set role ifelse-value auth-cordon-and-vma-warning? ["cordon"] ["entry"]
+          ] [
+            set role ifelse-value auth-safe-approach-and-security? ["ccp-guard"] ["entry"]
+          ]
+        ]
+        set health 100
+        set prep-timer ifelse-value (role = "entry") [w2-prep] [5]
+        set status ifelse-value (role = "entry" and not auth-immediate-police-entry? and w2-prep > 10) ["waiting-freeze"] ["staging"]
+        set id-delay-timer 0
+        set breach-timer 0
+        set first-aid-timer 0
+        set search-waypoints build-police-waypoints
+        set target-patch stage-p
+        set assigned-casualty nobody
+        set move-speed 2.2
+        set rumor-search-timer 0
+        set breaching-door-patch nobody
+      ]
+      set uid uid + 1
+    ]
+  ]
+
+  ; Fire/Rescue Crew: 5 firefighters at fire-dispatch-tick + 180 s
+  if (not fire-arrived?) and fire-dispatch-tick != -1 and ticks >= (fire-dispatch-tick + 180) [
+    set fire-arrived? true
+    if first-arrival-tick = -1 [ set first-arrival-tick ticks ]
+    let uid 1
+    while [uid <= 5] [
+      create-fire-units 1 [
+        set shape "person"
+        set size 1.4
+        set color orange
+        move-to spawn-p
+        set unit-id uid
+        set team-id 1
+        ifelse uid = 1 [
+          set role ifelse-value auth-cordon-and-vma-warning? ["cordon-warn"] ["warm-extract"]
+        ] [
+          ifelse uid = 2 [
+            set role ifelse-value auth-fire-facilitate-police? ["breach-support"] ["warm-extract"]
+          ] [
+            ifelse uid = 3 [
+              set role ifelse-value (auth-safe-approach-and-security? and auth-warm-zone-joint-extraction?) ["lookout"] ["warm-extract"]
+            ] [
+              set role "warm-extract"
+            ]
+          ]
+        ]
+        set status "staging"
+        set health 100
+        set carrying-casualty nobody
+        set assigned-casualty nobody
+        set care-timer 0
+        set target-patch stage-p
+        set move-speed 2.4
+      ]
+      set uid uid + 1
+    ]
+  ]
+
+  ; EMS Wave 1: 4 paramedics + 2 ambulances at ems-dispatch-tick + 180 s
+  if (not ems-wave1-arrived?) and ems-dispatch-tick != -1 and ticks >= (ems-dispatch-tick + 180) [
+    set ems-wave1-arrived? true
+    set ambulances-available ambulances-available + 2
+    if first-arrival-tick = -1 [ set first-arrival-tick ticks ]
+    let uid 1
+    while [uid <= 4] [
+      create-ems-units 1 [
+        set shape "person ems"
+        set size 1.4
+        set color lime
+        move-to spawn-p
+        set unit-id uid
+        set team-id ifelse-value (uid = 2 or uid = 3) [1] [0]
+        ifelse uid = 1 [
+          set role "medical-lead"
+        ] [
+          ifelse uid = 2 or uid = 3 [
+            set role "warm-extract"
+          ] [
+            set role "ccp-care"
+          ]
+        ]
+        set status "staging"
+        set health 100
+        set assigned-casualty nobody
+        set carrying-casualty nobody
+        set care-timer 0
+        set target-patch ccp-patch
+        set move-speed 2.4
+      ]
+      set uid uid + 1
+    ]
+  ]
+
+  ; EMS Wave 2: 4 paramedics + 2 ambulances at ems-dispatch-tick + 330 s
+  if (not ems-wave2-arrived?) and ems-dispatch-tick != -1 and ticks >= (ems-dispatch-tick + 330) [
+    set ems-wave2-arrived? true
+    set ambulances-available ambulances-available + 2
+    let uid 5
+    while [uid <= 8] [
+      create-ems-units 1 [
+        set shape "person ems"
+        set size 1.4
+        set color lime
+        move-to spawn-p
+        set unit-id uid
+        set team-id 0
+        set role "ccp-care"
+        set status "staging"
+        set health 100
+        set assigned-casualty nobody
+        set carrying-casualty nobody
+        set care-timer 0
+        set target-patch ccp-patch
+        set move-speed 2.4
+      ]
+      set uid uid + 1
+    ]
+  ]
+
+  ; Check two-agencies-arrived-tick
+  if two-agencies-arrived-tick = -1 [
+    let agencies-here (ifelse-value police-wave1-arrived? [1] [0]) +
+                      (ifelse-value fire-arrived? [1] [0]) +
+                      (ifelse-value ems-wave1-arrived? [1] [0])
+    if agencies-here >= 2 [
+      set two-agencies-arrived-tick ticks
+    ]
+  ]
+
+  ; Return ambulances from hospital round-trip queue (360 s turnaround)
+  if not empty? ambulance-return-queue [
+    let still-out []
+    foreach ambulance-return-queue [ ret-t ->
+      ifelse ret-t <= ticks [
+        set ambulances-available ambulances-available + 1
+      ] [
+        set still-out lput ret-t still-out
+      ]
+    ]
+    set ambulance-return-queue still-out
+  ]
+end
+
+; =============================================================================
+; 10. STEP 5 — DYNAMIC ZONES, WINDSHIELD REPORT & JOINT COMMAND (Section 7.8)
+; =============================================================================
+
+to update-zones-and-command
+  ; Windshield report, joint command, and Fire blueprint sharing (Section 7.8.2)
+  ifelse auth-windshield-and-rakel? [
+    if first-arrival-tick != -1 and (not windshield-report-sent?) and ticks >= (first-arrival-tick + 5) [
+      set windshield-report-sent? true
+      set windshield-report-tick ticks
+    ]
+    if two-agencies-arrived-tick != -1 and (not joint-command-established?) and ticks >= (two-agencies-arrived-tick + 15) [
+      set joint-command-established? true
+    ]
+    if fire-arrived? and auth-fire-facilitate-police? and (not fire-blueprints-shared?) [
+      set fire-blueprints-shared? true
+    ]
+  ] [
+    ; Siloed coordination delay (+60 s after 2 agencies arrive)
+    if two-agencies-arrived-tick != -1 and ticks >= (two-agencies-arrived-tick + 60) [
+      set joint-command-established? true
+      if fire-arrived? and auth-fire-facilitate-police? [
+        set fire-blueprints-shared? true
+      ]
+    ]
+  ]
+
+  ; On-scene PDV confirmation when priority dispatch was OFF (Kronan delayed Fire dispatch, Sec 7.5C)
+  if (not auth-prio-dispatch-all-agencies?) and pdv-confirmed-tick = -1 and attack-started? [
+    let arriving-units (turtle-set police-units ems-units) with [status != "incapacitated" and pxcor >= 3]
+    if any? arriving-units [
+      set pdv-confirmed-tick ticks
+      if fire-dispatch-tick = -1 [
+        set fire-dispatch-tick ticks + 15
+      ]
+    ]
+  ]
+
+  ; Dynamic Hot / Warm / Cold Zoning (Section 7.8.3)
+  ifelse perpetrator-neutralized? [
+    let all-cleared? not any? indoor-walkable-patches with [not police-cleared?]
+    let pol-inside? any? police-units with [status != "incapacitated" and [is-indoor?] of patch-here]
+    ifelse all-cleared? or ((ticks >= neutralized-tick + 20) and (pol-inside? or not any? police-units with [status != "incapacitated"])) [
+      ask patches with [zone != "cold"] [ set zone "cold" ]
+    ] [
+      ; Transitional clearing window immediately after neutralization
+      ask outdoor-patches with [zone != "cold"] [ set zone "cold" ]
+      ask indoor-walkable-patches [
+        ifelse police-cleared? [ set zone "warm" ] [ set zone "hot" ]
+      ]
+    ]
+  ] [
+    let perp one-of perpetrators
+    let pp [patch-here] of perp
+
+    ; [Spec Gap: SG-05] Update corridor-guarded? for cleared patches behind advancing police or corridor-guard
+    ask indoor-walkable-patches [ set corridor-guarded? false ]
+    let active-indoor-pol police-units with [
+      status != "incapacitated" and
+      (role = "entry" or role = "corridor-guard") and
+      [is-indoor?] of patch-here
+    ]
+    let min-pol-d 9999
+    if any? active-indoor-pol [
+      set min-pol-d min [[dist-perp-actual] of patch-here] of active-indoor-pol
+    ]
+    let portal-guarded? any? police-units with [
+      status != "incapacitated" and
+      role = "corridor-guard" and
+      distance (patch 33 24) <= 4
+    ]
+    ask indoor-walkable-patches with [police-cleared?] [
+      if (dist-perp-actual > min-pol-d) or (portal-guarded? and space-type = "social") [
+        set corridor-guarded? true
+      ]
+    ]
+
+    let lookout-active? any? fire-units with [status != "incapacitated" and role = "lookout"]
+
+    ; Indoor walkable patches (skip LoS raycast when already uncleared or dist-perp-actual <= 14)
+    ifelse auth-warm-zone-joint-extraction? [
+      ask indoor-walkable-patches [
+        ifelse (not police-cleared?) or dist-perp-actual <= 14 [
+          set zone "hot"
+          set police-cleared? false
+        ] [
+          ifelse ([distance pp] of self <= 35.0) and (has-los? self pp) [
+            set zone "hot"
+            set police-cleared? false
+          ] [
+            set zone ifelse-value (corridor-guarded? or lookout-active?) ["warm"] ["hot"]
+          ]
+        ]
+      ]
+    ] [
+      ; Cold-Zone-only rescue: all indoor patches stay Hot until neutralization
+      ask indoor-walkable-patches [
+        set zone "hot"
+      ]
+    ]
+
+    ; Outdoor patches (only raycast outdoor patches within 25 m of perp)
+    let any-indoor-warm? any? indoor-walkable-patches with [zone = "warm"]
+    ask outdoor-patches [ set zone "cold" ]
+    ask outdoor-patches with [distance (patch 10 24) <= 8.0] [
+      ; [Spec Gap: SG-06] Outdoor patches <= 8 m of Main Entrance without LoS:
+      ; classify as warm when Warm Zone extraction is active and perpetrator is > 14 m away.
+      ifelse auth-warm-zone-joint-extraction? and dist-perp-actual > 14 and any-indoor-warm? [
+        set zone "warm"
+      ] [
+        set zone "hot"
+      ]
+    ]
+    ask (([patches in-radius 25] of pp) with [space-type = "outdoor"]) [
+      if has-los? self pp [ set zone "hot" ]
+    ]
+  ]
+end
+
+; =============================================================================
+; 11. STEP 6 — PERPETRATOR BEHAVIOR, BALLISTICS & RELOADING (Section 7.6)
+; =============================================================================
+
+to step-perpetrator
+  ask perpetrators [
+    set shots-this-tick 0
+    if status = "neutralized" [ stop ]
+
+    ; 1. Reloading
+    if status = "reloading" [
+      set reload-timer reload-timer - 1
+      if reload-timer <= 0 [
+        set ammo-in-mag mag-size
+        set status "active"
+      ]
+      stop
+    ]
+
+    ; 2. Pre-Attack Approach (Sec 7.6.2: walk from (4,24) into Main Entrance (10,24) and enter building)
+    if status = "approaching" [
+      move-toward-patch (patch 10 24) 1.4 false false
+      if (distance (patch 10 24) <= 1.0) or (any? police-units with [status = "engaging"]) [
+        set status "active"
+        set attack-started? true
+        set attack-start-tick ticks
+        set phase "social-sweep"
+        set target-patch first sweep-waypoints
+        ; Step through Main Entrance threshold into Social Area interior
+        move-toward-patch (patch 12 24) move-speed false false
+      ]
+      stop
+    ]
+
+    ; 3. Active Shooting & Target Selection (up to 2 aimed shots/tick; 1 shot + advance if > 8 m per Sec 7.6.4)
+    let my-p patch-here
+    let shot-idx 0
+    while [shot-idx < 2 and status = "active" and ammo-in-mag > 0] [
+      let tgt select-perpetrator-target
+      ifelse tgt != nobody [
+        set ammo-in-mag ammo-in-mag - 1
+        set total-shots-fired total-shots-fired + 1
+        set shots-this-tick shots-this-tick + 1
+        set shot-idx shot-idx + 1
+
+        let d distance tgt
+        let m-posture 1.0
+        ifelse is-civilian? tgt [
+          let ast [action-state] of tgt
+          ifelse ast = "hidden" or ast = "sheltering" [
+            set m-posture 0.35
+          ] [
+            ifelse ast = "fleeing" or ast = "helping" [
+              set m-posture 0.70
+            ] [
+              set m-posture 1.0
+            ]
+          ]
+        ] [
+          ; Responder target posture modifier ([Spec Gap: SG-08] Fire/EMS safe-approach uses 0.55)
+          set m-posture ifelse-value auth-safe-approach-and-security? [0.55] [0.85]
+        ]
+
+        let p-hit clamp (0.75 * exp (-0.045 * d) * m-posture) 0.05 0.85
+        if random-float 1.0 < p-hit [
+          ifelse is-civilian? tgt [
+            apply-gunshot-to-civilian tgt
+          ] [
+            apply-gunshot-to-responder tgt
+          ]
+        ]
+
+        if ammo-in-mag <= 0 [
+          set status "reloading"
+          set reload-timer 4
+        ]
+        ; Sec 7.6.4: If civilian target is beyond 8 m, do not fire full 2-shot burst so perpetrator advances
+        if is-civilian? tgt and d > 8.0 [
+          set shot-idx 2
+        ]
+      ] [
+        ; No visible target in LoS
+        set shot-idx 2
+      ]
+    ]
+
+    ; 4. Movement & Hunting (if still active and fired < 2 shots)
+    if status = "active" and shots-this-tick < 2 [
+      ; Breaching locked classroom door (triggered only by unsilenced phone ring inside)
+      if breaching-door-patch != nobody [
+        set breach-timer breach-timer - 1
+        if breach-timer <= 0 [
+          let rid door-room-id breaching-door-patch
+          ifelse rid > 0 [
+            ask room-door-patches rid [
+              set door-locked? false
+              set door-breached? true
+            ]
+          ] [
+            ask breaching-door-patch [
+              set door-locked? false
+              set door-breached? true
+            ]
+          ]
+          set breaching-door-patch nobody
+          if target-patch != nobody [
+            move-toward-patch target-patch move-speed false false
+          ]
+        ]
+        stop
+      ]
+
+      ; Investigating audible phone ring
+      if phase = "investigate-sound" and target-patch != nobody [
+        ; Check if blocked by a locked classroom door leading to target-patch's room
+        let tgt-rid [room-id] of target-patch
+        let adj-locked one-of (neighbors4 with [space-type = "door" and door-locked?])
+        if adj-locked != nobody and (tgt-rid = 0 or door-room-id adj-locked = tgt-rid) [
+          set breaching-door-patch adj-locked
+          set breach-timer 15
+          stop
+        ]
+        move-toward-patch target-patch move-speed false false
+        if distance target-patch <= 2.0 [
+          set phase ifelse-value (pxcor >= 34) ["corridor-sweep"] ["social-sweep"]
+          set target-patch first sweep-waypoints
+        ]
+        stop
+      ]
+
+      ; Advance toward visible indoor civilian target cluster beyond 8 m
+      let vis-civ select-visible-civilian-target
+      if vis-civ != nobody and [is-indoor?] of [patch-here] of vis-civ and distance vis-civ > 8.0 [
+        move-toward-patch ([patch-here] of vis-civ) move-speed false false
+        stop
+      ]
+
+      ; Check nearby unlocked classroom door (within 3 m) not yet checked in this pass
+      let nearby-unlocked one-of (patches in-radius 3 with [
+        space-type = "door" and not door-locked? and not member? (door-room-id self) [checked-rooms] of myself
+      ])
+      if nearby-unlocked != nobody [
+        let rid door-room-id nearby-unlocked
+        if rid > 0 [
+          set checked-rooms lput rid checked-rooms
+          let room-peek one-of patches with [room-id = rid and any? neighbors4 with [space-type = "door"]]
+          if room-peek != nobody [
+            move-toward-patch room-peek move-speed false false
+            stop
+          ]
+        ]
+      ]
+
+      ; Follow ordered sweep waypoints
+      if target-patch = nobody [
+        set target-patch first sweep-waypoints
+      ]
+      move-toward-patch target-patch move-speed false false
+      if distance target-patch <= 1.5 [
+        set sweep-waypoints lput (first sweep-waypoints) (but-first sweep-waypoints)
+        ; When completing East Exit (69, 24), reverse sweep back toward Social Area
+        if target-patch = patch 69 24 [
+          set sweep-waypoints reverse build-perp-waypoints
+          set checked-rooms []
+        ]
+        if target-patch = patch 15 24 and first sweep-waypoints != patch 15 24 [
+          set checked-rooms []
+        ]
+        set target-patch first sweep-waypoints
+        set phase ifelse-value ([pxcor] of target-patch >= 34) ["corridor-sweep"] ["social-sweep"]
+      ]
+    ]
+  ]
+end
+
+to-report select-perpetrator-target
+  let my-p patch-here
+  ; Priority 1: Armed police within 35 m LoS, or exposed Fire/EMS within 25 m LoS
+  let vis-pol police-units with [
+    status != "incapacitated" and
+    distance myself <= 35.0 and
+    has-los? my-p patch-here
+  ]
+  if any? vis-pol [
+    report min-one-of vis-pol [distance myself]
+  ]
+  let vis-other (turtle-set fire-units ems-units) with [
+    status != "incapacitated" and
+    distance myself <= 25.0 and
+    has-los? my-p patch-here
+  ]
+  if any? vis-other [
+    report min-one-of vis-other [distance myself]
+  ]
+  ; Priority 2: Visible alive civilians
+  report select-visible-civilian-target
+end
+
+to-report select-visible-civilian-target
+  let my-p patch-here
+  let vis-civs (civilians in-radius 35.0) with [
+    health-state != "deceased" and
+    not in-hospital? and
+    ([is-indoor?] of patch-here or ([min-exit-euclid-dist] of patch-here < 12.0 and action-state != "turned-away")) and
+    has-los? my-p patch-here
+  ]
+  if not any? vis-civs [ report nobody ]
+  ; Prioritize indoor civilians over exterior-threshold evacuees, and standing groups over downed red casualties
+  let indoor-civs vis-civs with [[is-indoor?] of patch-here]
+  if any? indoor-civs [ set vis-civs indoor-civs ]
+  let standing vis-civs with [health-state = "uninjured" or health-state = "yellow"]
+  if any? standing [ set vis-civs standing ]
+  ; Maximize local-crowd, tie-breaking by shortest distance
+  report max-one-of vis-civs [([local-crowd] of patch-here) * 1000 - distance myself]
+end
+
+; Section 7.7.1: Apply gunshot wound to civilian
+to apply-gunshot-to-civilian [civ]
+  let old-hs [health-state] of civ
+  if old-hs = "red" or old-hs = "yellow" [
+    ask civ [
+      set health-state "deceased"
+      set action-state "deceased"
+      set survival-timer 0
+      set deterioration-rate 0
+    ]
+    release-on-casualty-death civ
+    stop
+  ]
+  if old-hs = "uninjured" [
+    let r random-float 1.0
+    ifelse r < 0.25 [
+      ; Instant fatal (25%)
+      ask civ [
+        set health-state "deceased"
+        set action-state "deceased"
+        set injury-tick ticks
+        set survival-timer 0
+        set deterioration-rate 0
+        set preventable-death? false
+      ]
+      release-on-casualty-death civ
+    ] [
+      ifelse r < 0.70 [
+        ; Severe / Red (45%)
+        ask civ [
+          set health-state "red"
+          set injury-tick ticks
+          set survival-timer clamp (random-normal 420 90) 180 720
+          set deterioration-rate 1.0
+          set action-state "waiting-rescue"
+          if helping-target != nobody [
+            ask helping-target [ if being-helped-by = civ [ set being-helped-by nobody ] ]
+            set helping-target nobody
+          ]
+        ]
+      ] [
+        ; Moderate / Yellow (30%)
+        ask civ [
+          set health-state "yellow"
+          set injury-tick ticks
+          set survival-timer clamp (random-normal 900 180) 480 1500
+          set deterioration-rate 0.6
+          set action-state "fleeing"
+          if helping-target != nobody [
+            ask helping-target [ if being-helped-by = civ [ set being-helped-by nobody ] ]
+            set helping-target nobody
+          ]
+        ]
+      ]
+    ]
+  ]
+end
+
+; Section 7.6.3: Apply gunshot damage to responder
+to apply-gunshot-to-responder [resp]
+  ask resp [
+    set health health - 35
+    if health <= 0 [
+      set health 0
+      set status "incapacitated"
+      set responder-casualties responder-casualties + 1
+      release-responder-pointers self
+    ]
+  ]
+end
+
+; =============================================================================
+; 12. STEP 7 — CIVILIAN SENSING, 112 CALLS, RUMORS & PHONES (Sec 7.3 & 7.5)
+; =============================================================================
+
+to step-civilian-sensing
+  let perp one-of perpetrators
+  let perp-alive? (perp != nobody and [status] of perp != "neutralized")
+  let pp ifelse-value (perp != nobody) [[patch-here] of perp] [nobody]
+  let p-status ifelse-value (perp != nobody) [[status] of perp] ["neutralized"]
+  let p-shots ifelse-value (perp != nobody) [[shots-this-tick] of perp] [0]
+
+  ask civilians with [health-state != "deceased" and not in-hospital?] [
+    let my-p patch-here
+
+    ; 1a. Direct visual detection of weapon / perpetrator
+    let sees-perp? perp-alive? and has-los? my-p pp
+    if sees-perp? [
+      set last-seen-perp-patch pp
+      set last-seen-perp-tick ticks
+      set rumor-perp-patch nobody
+      ifelse p-status = "approaching" [
+        if civ-report-suspicious-early? [
+          if not aware? [
+            set aware? true
+            set aware-tick ticks
+          ]
+          if (not called-112?) and call-112-retry-timer <= 0 [
+            attempt-112-call true
+          ]
+        ]
+      ] [
+        if not aware? [
+          set aware? true
+          set aware-tick ticks
+        ]
+      ]
+    ]
+
+    ; 1b. Auditory gunshot detection
+    if (not aware?) and attack-started? and (p-shots > 0 or (ticks - attack-start-tick) <= 3) [
+      if gunshot-audible? my-p pp [
+        set aware? true
+        set aware-tick ticks
+      ]
+    ]
+
+    ; 1c. VMA / SMS Broadcast on ticks = vma-sent-tick
+    if (not aware?) and auth-cordon-and-vma-warning? and vma-sent? and ticks = vma-sent-tick [
+      if random-float 1.0 < 0.85 [
+        set aware? true
+        set aware-tick ticks
+      ]
+    ]
+
+    ; 1d. Peer warning (civ-warn-others?)
+    if civ-warn-others? and aware? and (action-state = "fleeing" or action-state = "sheltering") [
+      let my-exits known-exits
+      let unaware-peers (other civilians in-radius 8.0) with [
+        health-state != "deceased" and
+        not in-hospital? and
+        not aware? and
+        verbal-audible? my-p patch-here
+      ]
+      ask unaware-peers [
+        set aware? true
+        set aware-tick ticks
+        if not civ-know-emergency-exits? [
+          set known-exits remove-duplicates (sentence known-exits my-exits)
+        ]
+      ]
+    ]
+
+    ; 1e. Authority verbal orders alert unaware civilians and share nearest safe exit
+    let nearby-auth ((turtle-set police-units fire-units) in-radius 8.0) with [
+      status != "incapacitated" and
+      verbal-audible? my-p patch-here
+    ]
+    if any? nearby-auth [
+      if not aware? [
+        set aware? true
+        set aware-tick ticks
+      ]
+      if not civ-know-emergency-exits? [
+        let best-e find-nearest-exit-id my-p
+        if not member? best-e known-exits [
+          set known-exits lput best-e known-exits
+        ]
+      ]
+    ]
+
+    ; 2. Visible exit discovery when civ-know-emergency-exits? = false
+    if not civ-know-emergency-exits? [
+      let eid 0
+      while [eid <= 3] [
+        if not member? eid known-exits [
+          let ep item eid exit-patches-list
+          if any? ep with [distance myself <= 10.0 and has-los? my-p self] [
+            set known-exits lput eid known-exits
+          ]
+        ]
+        set eid eid + 1
+      ]
+    ]
+
+    ; 3. Rumor generation & spread when civ-no-unconfirmed-info? = false (Sec 7.3.4)
+    ifelse civ-no-unconfirmed-info? [
+      set rumor-perp-patch nobody
+    ] [
+      if aware? and (ticks - last-seen-perp-tick) > 10 and perp-alive? [
+        if rumor-perp-patch = nobody and random-float 1.0 < 0.015 [
+          let r-cand patches with [
+            (space-type = "corridor" or space-type = "social") and
+            distance pp >= 15.0
+          ]
+          if any? r-cand [
+            set rumor-perp-patch one-of r-cand
+          ]
+        ]
+        if rumor-perp-patch != nobody [
+          let rpatch rumor-perp-patch
+          ask (other civilians in-radius 8.0) with [
+            health-state != "deceased" and
+            not in-hospital? and
+            aware? and
+            rumor-perp-patch = nobody and
+            (ticks - last-seen-perp-tick) > 10
+          ] [
+            if random-float 1.0 < 0.50 [
+              set rumor-perp-patch rpatch
+            ]
+          ]
+        ]
+      ]
+    ]
+
+    ; 4. Unsilenced phone compromise while hidden (Sec 7.3.5)
+    if action-state = "hidden" [
+      ifelse civ-silence-phones? [
+        set phone-silenced? true
+      ] [
+        set phone-silenced? false
+        ifelse phone-ring-cooldown > 0 [
+          set phone-ring-cooldown phone-ring-cooldown - 1
+        ] [
+          if random-float 1.0 < 0.025 [
+            set phone-ring-cooldown 30
+            if perp-alive? and phone-audible? my-p pp [
+              set phone-compromise-events phone-compromise-events + 1
+              ask perp [
+                if status = "active" or status = "reloading" [
+                  set phase "investigate-sound"
+                  set target-patch my-p
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+
+    ; 5. Non-essential personal mobile calls when civ-avoid-network-overload? = false (Sec 7.5A)
+    if (not civ-avoid-network-overload?) and aware? and (not making-nonessential-call?) and health-state != "red" [
+      if ([is-indoor?] of my-p) or evacuated? [
+        if random-float 1.0 < 0.06 [
+          set making-nonessential-call? true
+          set nonessential-call-timer 45
+          set network-load (count civilians with [making-nonessential-call?]) + active-112-calls
+        ]
+      ]
+    ]
+
+    ; 6. Civilian 112 call initiation & follow-ups (Sec 7.5B)
+    if call-112-retry-timer > 0 [ set call-112-retry-timer call-112-retry-timer - 1 ]
+    if followup-112-cooldown > 0 [ set followup-112-cooldown followup-112-cooldown - 1 ]
+    if order-check-cooldown > 0 [ set order-check-cooldown order-check-cooldown - 1 ]
+
+    ; [Spec Gap: SG-12] Include aware "normal"/"sheltering"/"waiting-rescue" civilians out of direct LoS
+    ; so all-civilian-switches-OFF still generates vague 112 calls (per Self-Verification Audit #3).
+    let eligible-112? aware? and action-state != "being-carried" and (
+      action-state = "hidden" or
+      action-state = "evacuated" or
+      (not sees-perp?)
+    )
+    if eligible-112? and call-112-retry-timer <= 0 [
+      ifelse not called-112? [
+        let p-att ifelse-value civ-structured-112-alarm? [0.25] [0.08]
+        if random-float 1.0 < p-att [
+          attempt-112-call false
+        ]
+      ] [
+        ; Follow-up live 112 sighting update (>= 8 m shift, 20 s cooldown)
+        if auth-relay-live-112-updates? and civ-structured-112-alarm? and followup-112-cooldown <= 0 and perp-alive? [
+          let fresh-p nobody
+          ifelse last-seen-perp-patch != nobody and (ticks - last-seen-perp-tick) <= 15 [
+            set fresh-p last-seen-perp-patch
+          ] [
+            if (not civ-no-unconfirmed-info?) and rumor-perp-patch != nobody [
+              set fresh-p rumor-perp-patch
+            ]
+          ]
+          let prev-rep last-reported-perp-patch
+          if fresh-p != nobody and (prev-rep = nobody or ([distance prev-rep] of fresh-p >= 8.0)) [
+            attempt-112-call false
+          ]
+        ]
+      ]
+    ]
+  ]
+end
+
+to attempt-112-call [is-preshot?]
+  set network-load (count civilians with [making-nonessential-call?]) + active-112-calls
+  let p-conn ifelse-value (network-load <= network-capacity) [
+    1.0
+  ] [
+    max (list 0.15 (1.0 - 0.025 * (network-load - network-capacity)))
+  ]
+  ifelse random-float 1.0 <= p-conn [
+    set calls-112-connected calls-112-connected + 1
+    set active-112-calls active-112-calls + 1
+    set network-load (count civilians with [making-nonessential-call?]) + active-112-calls
+    set called-112? true
+    set followup-112-cooldown 20
+    if first-112-tick = -1 [ set first-112-tick ticks ]
+
+    let is-struct? civ-structured-112-alarm? or is-preshot?
+    ifelse is-struct? [
+      set structured-112-count structured-112-count + 1
+      let report-p nobody
+      let is-rum? false
+      ifelse last-seen-perp-patch != nobody and (ticks - last-seen-perp-tick) <= 20 [
+        set report-p last-seen-perp-patch
+        set is-rum? false
+      ] [
+        if (not civ-no-unconfirmed-info?) and rumor-perp-patch != nobody [
+          set report-p rumor-perp-patch
+          set is-rum? true
+          set rumor-calls-112 rumor-calls-112 + 1
+        ]
+      ]
+      if report-p != nobody [
+        set last-reported-perp-patch report-p
+        if auth-relay-live-112-updates? [
+          set pending-112-relays lput (list (ticks + 5) report-p is-rum?) pending-112-relays
+        ]
+      ]
+    ] [
+      set vague-112-count vague-112-count + 1
+    ]
+  ] [
+    set calls-112-dropped calls-112-dropped + 1
+    set call-112-retry-timer 10
+  ]
+end
+
+to-report find-nearest-exit-id [p]
+  let best-id 0
+  let best-d [dist-exit-0] of p
+  if [dist-exit-1] of p < best-d [ set best-d [dist-exit-1] of p set best-id 1 ]
+  if [dist-exit-2] of p < best-d [ set best-d [dist-exit-2] of p set best-id 2 ]
+  if [dist-exit-3] of p < best-d [ set best-d [dist-exit-3] of p set best-id 3 ]
+  report best-id
+end
+
+; =============================================================================
+; 13. STEP 8 — CIVILIAN TACTICAL DECISION HIERARCHY (Section 7.4)
+; =============================================================================
+
+to step-civilian-actions
+  let perp one-of perpetrators
+  let perp-alive? (perp != nobody and [status] of perp != "neutralized")
+  let pp ifelse-value (perp != nobody) [[patch-here] of perp] [nobody]
+
+  ask civilians with [
+    health-state != "deceased" and
+    not in-hospital? and
+    carried-by = nobody and
+    health-state != "red" and
+    not at-ccp?
+  ] [
+    let my-p patch-here
+
+    ; --- Branch 1: Late-Arriving Outdoor Bystanders (Sec 7.4.2) ---
+    if civ-origin = "bystander" and (not [is-indoor?] of my-p) [
+      step-outdoor-bystander my-p
+      stop
+    ]
+
+    ; Unaware indoor civilians stay in normal state
+    if not aware? [ stop ]
+
+    ; Reaction delay countdown (Sec 7.3.2)
+    if reaction-delay > 0 [
+      set reaction-delay reaction-delay - 1
+      stop
+    ]
+
+    ; --- Branch 2: Outdoor Post-Evacuation Behavior (Sec 7.4.1) ---
+    if not [is-indoor?] of my-p [
+      step-outdoor-evacuee my-p
+      stop
+    ]
+
+    ; --- Branch 3: Indoor Protective Decision (Sec 7.4.3) ---
+    ; 3a. Active peer helping continuation (civ-help-others?)
+    if helping-target != nobody [
+      let help-tgt helping-target
+      ifelse (not is-civilian? help-tgt) or ([health-state] of help-tgt = "deceased") or ([in-hospital?] of help-tgt) or
+             ([carried-by] of help-tgt != nobody) or (not [is-indoor?] of [patch-here] of help-tgt) [
+        if is-civilian? help-tgt and [being-helped-by] of help-tgt = self [
+          ask help-tgt [ set being-helped-by nobody ]
+        ]
+        set helping-target nobody
+        set action-state "fleeing"
+      ] [
+        ifelse [health-state] of help-tgt = "red" [
+          ; Drag red casualty behind nearest cover/alcove at 1.2 m/s
+          let cov shelter-target-patch
+          if cov = nobody or (not [is-walkable?] of cov) [
+            set cov find-nearby-cover-or-alcove my-p 6.0
+            set shelter-target-patch cov
+          ]
+          ifelse cov != nobody and distance cov > 1.0 [
+            move-toward-patch cov (1.2 * crowd-factor) false false
+            ask help-tgt [ move-to [patch-here] of myself ]
+          ] [
+            ask help-tgt [ set being-helped-by nobody ]
+            set helping-target nobody
+            set shelter-target-patch nobody
+            set action-state "fleeing"
+          ]
+          stop
+        ] [
+          ; Escort yellow injured peer along safest exit at capped speed (0.75 * peer-base-speed)
+          let eval-res evaluate-best-exit my-p perp-alive? pp
+          let best-e item 0 eval-res
+          let best-cost item 1 eval-res
+          if best-e >= 0 and best-cost < 500 [
+            set chosen-exit best-e
+            let spd min (list base-speed (0.75 * [base-speed] of help-tgt)) * crowd-factor
+            step-flee-toward-exit best-e spd
+            ; Pull/escort peer if lagging behind
+            if distance help-tgt > 1.5 [
+              ask help-tgt [ move-toward-patch ([patch-here] of myself) (0.75 * base-speed * crowd-factor) false false ]
+            ]
+            stop
+          ]
+        ]
+      ]
+    ]
+
+    ; 3b. Post-neutralization classroom door unlock when Police/Fire within 4 m (Sec 7.4.3 Case 2)
+    if action-state = "hidden" and [room-id] of my-p > 0 and perpetrator-neutralized? [
+      let rid [room-id] of my-p
+      let rdoors room-door-patches rid
+      if any? rdoors with [door-locked?] [
+        let auth-near? any? (turtle-set police-units fire-units) with [
+          status != "incapacitated" and min [distance myself] of rdoors <= 4.0
+        ]
+        if auth-near? and order-check-cooldown <= 0 [
+          set order-check-cooldown 5
+          let p-comply ifelse-value civ-follow-authority-orders? [0.95] [0.35]
+          if random-float 1.0 < p-comply [
+            ask rdoors [ set door-locked? false ]
+            set action-state "fleeing"
+          ]
+        ]
+      ]
+    ]
+
+    ; 3c. Authority override orders (evacuation utrymning / shelter-in-place inrymning)
+    let auth-ordered-flee? false
+    let auth-ordered-shelter? false
+    let nearby-auth ((turtle-set police-units fire-units) in-radius 8.0) with [
+      status != "incapacitated" and
+      verbal-audible? my-p patch-here
+    ]
+    if any? nearby-auth and order-check-cooldown <= 0 [
+      set order-check-cooldown 10
+      let p-comply ifelse-value civ-follow-authority-orders? [0.95] [0.35]
+      if random-float 1.0 < p-comply [
+        let eval-auth evaluate-best-exit my-p perp-alive? pp
+        ifelse perpetrator-neutralized? or (item 1 eval-auth < 500) [
+          set auth-ordered-flee? true
+          if [room-id] of my-p > 0 [
+            ask room-door-patches ([room-id] of my-p) [ set door-locked? false ]
+          ]
+        ] [
+          set auth-ordered-shelter? true
+        ]
+      ]
+    ]
+
+    ; 3d. Continuous alertness while hidden (every 5 ticks, Sec 7.4.3 Case 2)
+    if action-state = "hidden" and (not auth-ordered-flee?) [
+      ; Maintain locked classroom door if inside classroom & no fleeing civ in doorway
+      if [room-id] of my-p > 0 and (not perpetrator-neutralized?) [
+        let rid [room-id] of my-p
+        let rdoors room-door-patches rid
+        if (not any? rdoors with [door-breached?]) and
+           (not any? (civilians-on rdoors) with [action-state = "fleeing" or action-state = "sheltering"]) [
+          ask rdoors [ set door-locked? true ]
+        ]
+      ]
+      ; Reassess every 5 ticks
+      if (ticks mod 5 = 0) and civ-flee? [
+        let can-reassess? (not perp-alive?) or ((not has-los? my-p pp) and ([dist-perp-actual] of my-p > 22))
+        if can-reassess? [
+          let eval-h evaluate-best-exit my-p perp-alive? pp
+          if item 0 eval-h >= 0 and item 1 eval-h < 500 [
+            if [room-id] of my-p > 0 [
+              ask room-door-patches ([room-id] of my-p) [ set door-locked? false ]
+            ]
+            set action-state "fleeing"
+          ]
+        ]
+      ]
+      if action-state = "hidden" [ stop ]
+    ]
+
+    ; 3e. Step A — Evaluate reachable safe exits
+    let can-flee? civ-flee? or auth-ordered-flee? or (health-state = "yellow" and action-state = "fleeing")
+    let best-e -1
+    let best-cost 9999
+    if can-flee? and (not auth-ordered-shelter?) [
+      let eval-res evaluate-best-exit my-p perp-alive? pp
+      set best-e item 0 eval-res
+      set best-cost item 1 eval-res
+    ]
+
+    ; 3f. Step B — Action selection
+    ; Case 1: Flee
+    ifelse can-flee? and best-e >= 0 and best-cost < 500 [
+      set action-state "fleeing"
+      set chosen-exit best-e
+      ; Unlock classroom door from inside if leaving a locked room to flee
+      if [room-id] of my-p > 0 [
+        let rdoors room-door-patches ([room-id] of my-p)
+        if any? rdoors with [door-locked?] [
+          ask rdoors [ set door-locked? false ]
+        ]
+      ]
+
+      ; Optional Peer Helping (civ-help-others?)
+      if civ-help-others? and health-state = "uninjured" and helping-target = nobody and ((not perp-alive?) or (not has-los? my-p pp)) [
+        let near-yel min-one-of ((other civilians in-radius 4.0) with [
+          health-state = "yellow" and
+          not in-hospital? and
+          being-helped-by = nobody and
+          carried-by = nobody and
+          [is-indoor?] of patch-here
+        ]) [distance myself]
+        ifelse near-yel != nobody [
+          set helping-target near-yel
+          set action-state "helping"
+          ask near-yel [ set being-helped-by myself ]
+        ] [
+          let near-red min-one-of ((other civilians in-radius 3.0) with [
+            health-state = "red" and
+            not in-hospital? and
+            being-helped-by = nobody and
+            carried-by = nobody and
+            [is-indoor?] of patch-here
+          ]) [distance myself]
+          if near-red != nobody [
+            let near-cov find-nearby-cover-or-alcove ([patch-here] of near-red) 5.0
+            if near-cov != nobody [
+              set helping-target near-red
+              set shelter-target-patch near-cov
+              set action-state "helping"
+              ask near-red [ set being-helped-by myself ]
+            ]
+          ]
+        ]
+      ]
+
+      let eff-v base-speed
+      if health-state = "yellow" [
+        set eff-v base-speed * (ifelse-value (being-helped-by != nobody) [0.75] [0.45])
+      ]
+      set eff-v eff-v * crowd-factor
+      step-flee-toward-exit best-e eff-v
+    ] [
+      ; Case 2: Seek Shelter / Hide
+      ifelse civ-seek-shelter? or auth-ordered-shelter? [
+        step-seek-shelter my-p perp-alive? pp
+      ] [
+        ; Case 3: Fallback (both civ-flee? and civ-seek-shelter? are false)
+        if perp-alive? and has-los? my-p pp [
+          let away-nbs neighbors4 with [is-walkable? and not door-locked?]
+          if any? away-nbs [
+            let best-away max-one-of away-nbs [distance pp + random-float 0.5]
+            execute-corner-safe-substep best-away 0.5 false false
+          ]
+        ]
+      ]
+    ]
+  ]
+end
+
+to step-outdoor-bystander [my-p]
+  let perp one-of perpetrators
+  let perp-alive? (perp != nobody and [status] of perp != "neutralized")
+
+  ; Already turned away -> walk directly to nearest world edge (outdoor open space, no BFS needed)
+  if action-state = "turned-away" [
+    let edge-p nearest-world-edge-patch my-p
+    if distance edge-p > 1.0 [
+      step-direct-outdoor edge-p (0.65 * base-speed * crowd-factor)
+    ]
+    stop
+  ]
+
+  ; Check cordon or VMA cue (Sec 7.4.2)
+  let near-cordon? ([cordoned?] of my-p) or any? ((turtle-set police-units fire-units) in-radius 6.0) with [
+    status != "incapacitated" and
+    (role = "cordon" or role = "cordon-warn")
+  ]
+  if (near-cordon? or (vma-sent? and aware?)) and (not cordon-checked?) [
+    set cordon-checked? true
+    let p-comply ifelse-value civ-follow-authority-orders? [0.95] [0.35]
+    if random-float 1.0 < p-comply [
+      set action-state "turned-away"
+      set bystanders-turned-away bystanders-turned-away + 1
+      stop
+    ]
+  ]
+
+  ; Aware bystander outdoors flees away from building ([Spec Gap: SG-10])
+  if aware? [
+    if reaction-delay > 0 [
+      set reaction-delay reaction-delay - 1
+      stop
+    ]
+    let edge-p nearest-world-edge-patch my-p
+    ifelse distance (patch 10 24) < 12.0 [
+      set action-state "fleeing"
+      step-direct-outdoor edge-p (base-speed * crowd-factor)
+    ] [
+      set action-state "turned-away"
+    ]
+    stop
+  ]
+
+  ; Unaware bystander walks toward Main Entrance (10, 24) using precomputed dist-exit-0
+  ; [Spec Gap: SG-12] Once perpetrator is neutralized, stop outside perimeter rather than entering cleared building.
+  if perpetrator-neutralized? [
+    if distance (patch 10 24) <= 10.0 [
+      set action-state "turned-away"
+    ]
+    stop
+  ]
+  ifelse distance (patch 10 24) > 1.2 [
+    move-along-bfs-field "dist-exit-0" (0.45 * base-speed * crowd-factor) false false false
+  ] [
+    ; Unaware bystander enters Social Area if no cordon stopped them
+    step-direct-outdoor (patch 14 24) (0.45 * base-speed * crowd-factor)
+  ]
+end
+
+to step-direct-outdoor [target-p step-dist]
+  if target-p = nobody or step-dist <= 0 [ stop ]
+  let k ceiling (step-dist / 0.5)
+  if k < 1 [ set k 1 ]
+  let ds step-dist / k
+  repeat k [
+    if distance target-p <= 0.2 [ stop ]
+    execute-corner-safe-substep target-p ds false false
+  ]
+end
+
+to step-outdoor-evacuee [my-p]
+  let d-exit [min-exit-euclid-dist] of my-p
+  if d-exit >= 3.0 [ set evacuated? true ]
+
+  ; Yellow injured outdoors moves directly to Outer CCP (Sec 7.4.1)
+  if health-state = "yellow" [
+    ifelse distance ccp-patch <= 2.0 [
+      set at-ccp? true
+      set evacuated? true
+      set action-state "waiting-rescue"
+      set ccp-arrival-tick ticks
+      set casualties-at-ccp casualties-at-ccp + 1
+    ] [
+      let eff-v base-speed * (ifelse-value (being-helped-by != nobody) [0.75] [0.45]) * crowd-factor
+      move-along-bfs-field "dist-ccp" eff-v false false false
+    ]
+    stop
+  ]
+
+  ; Uninjured outdoor dispersal (civ-avoid-crowds?)
+  ifelse civ-avoid-crowds? [
+    ifelse d-exit < 12.0 or ([local-crowd] of my-p > 3) [
+      set action-state "fleeing"
+      let nbs neighbors4 with [space-type = "outdoor" and is-walkable?]
+      if any? nbs [
+        let best-out max-one-of nbs [min-exit-euclid-dist - 0.8 * local-crowd + random-float 0.2]
+        step-direct-outdoor best-out (base-speed * crowd-factor)
+      ]
+    ] [
+      set action-state "evacuated"
+      set evacuated? true
+    ]
+  ] [
+    ; Cluster near exterior exit (2-5 m outside)
+    ifelse d-exit < exterior-stop-dist [
+      set action-state "fleeing"
+      let nbs neighbors4 with [space-type = "outdoor" and is-walkable?]
+      if any? nbs [
+        let best-out max-one-of nbs [min-exit-euclid-dist + random-float 0.2]
+        step-direct-outdoor best-out (base-speed * crowd-factor)
+      ]
+    ] [
+      set action-state "evacuated"
+      set evacuated? true
+    ]
+  ]
+end
+
+to-report min-distance-to-any-exit [p]
+  let d0 min [[distance p] of self] of (item 0 exit-patches-list)
+  let d1 min [[distance p] of self] of (item 1 exit-patches-list)
+  let d2 min [[distance p] of self] of (item 2 exit-patches-list)
+  let d3 min [[distance p] of self] of (item 3 exit-patches-list)
+  report min (list d0 d1 d2 d3)
+end
+
+to-report nearest-world-edge-patch [p]
+  let candidates (list
+    patch 0 ([pycor] of p)
+    patch ([pxcor] of p) 0
+    patch ([pxcor] of p) max-pycor
+    patch max-pxcor ([pycor] of p)
+  )
+  let best-p first candidates
+  let best-d [distance best-p] of p
+  foreach but-first candidates [ cand-edge ->
+    let d [distance cand-edge] of p
+    if d < best-d [
+      set best-d d
+      set best-p cand-edge
+    ]
+  ]
+  report best-p
+end
+
+; Section 7.4.3 Step A: Exit utility evaluation
+to-report evaluate-best-exit [my-p perp-alive? pp]
+  let t-perc nobody
+  if perp-alive? [
+    ifelse last-seen-perp-patch != nobody and (ticks - last-seen-perp-tick) <= 15 [
+      set t-perc last-seen-perp-patch
+    ] [
+      ifelse rumor-perp-patch != nobody [
+        set t-perc rumor-perp-patch
+      ] [
+        if attack-started? and ([dist-perp-actual] of my-p <= 18) [
+          set t-perc pp
+        ]
+      ]
+    ]
+  ]
+
+  let w-crowd ifelse-value civ-avoid-crowds? [1.5] [0.0]
+  let best-e -1
+  let best-cost 999999
+
+  foreach known-exits [ eid ->
+    let de [dist-to-exit-id eid] of my-p
+    let ce ifelse-value (w-crowd > 0) [item eid exit-crowd-counts] [0]
+    let re 0
+    if t-perc != nobody [
+      let d-now [distance t-perc] of my-p
+      let perp-de [dist-to-exit-id eid] of t-perc
+      let nbs [neighbors4 with [is-walkable?]] of my-p
+      let moves-closer? false
+      if any? nbs [
+        let next-nb min-one-of nbs [dist-to-exit-id eid]
+        if next-nb != nobody and ([distance t-perc] of next-nb < d-now) [
+          set moves-closer? true
+        ]
+      ]
+      if (d-now < 20.0 and moves-closer?) or (perp-de < de + 2 and d-now < 25.0) [
+        set re 1000
+      ]
+    ]
+    let cost de + w-crowd * ce + re
+    if cost < best-cost [
+      set best-cost cost
+      set best-e eid
+    ]
+  ]
+  report (list best-e best-cost)
+end
+
+to step-flee-toward-exit [eid step-dist]
+  ; If already on the target exit patch, step directly outdoors
+  if [exit-id] of patch-here = eid [
+    let out-nb one-of neighbors4 with [space-type = "outdoor"]
+    if out-nb != nobody [
+      move-toward-patch out-nb step-dist false false
+    ]
+    stop
+  ]
+  let field-name (word "dist-exit-" eid)
+  move-along-bfs-field field-name step-dist false civ-avoid-crowds? false
+end
+
+to step-seek-shelter [my-p perp-alive? pp]
+  set action-state "sheltering"
+  let t-perc nobody
+  if perp-alive? [
+    set t-perc ifelse-value (last-seen-perp-patch != nobody and (ticks - last-seen-perp-tick) <= 15) [last-seen-perp-patch] [pp]
+  ]
+
+  ; Check if already in valid shelter (alcove, classroom, or LoS-shielded cover patch)
+  let in-shelter? (
+    ([space-type] of my-p = "alcove") or
+    ([space-type] of my-p = "room") or
+    ([space-type] of my-p = "social" and any? neighbors4 with [space-type = "cover"] and (t-perc = nobody or not has-los? my-p t-perc))
+  )
+  if in-shelter? [
+    set action-state "hidden"
+    set shelter-target-patch my-p
+    if civ-silence-phones? [ set phone-silenced? true ]
+    ; Lock classroom door if inside a room and no fleeing civ in doorway
+    if [room-id] of my-p > 0 [
+      let rid [room-id] of my-p
+      let rdoors room-door-patches rid
+      if (not any? rdoors with [door-breached?]) and
+         (not any? (civilians-on rdoors) with [action-state = "fleeing" or action-state = "sheltering"]) [
+        ask rdoors [ set door-locked? true ]
+      ]
+    ]
+    stop
+  ]
+
+  ; Move toward nearest accessible shelter patch using dist-shelter gradient
+  let eff-v base-speed * (ifelse-value (health-state = "yellow") [0.45] [1.0]) * crowd-factor
+  ; If adjacent to an unlocked cover/alcove shielding LoS, move directly there
+  let near-cov find-nearby-cover-or-alcove my-p 6.0
+  ifelse near-cov != nobody and (t-perc = nobody or not has-los? near-cov t-perc) [
+    set shelter-target-patch near-cov
+    move-toward-patch near-cov eff-v false false
+  ] [
+    move-along-bfs-field "dist-shelter" eff-v false false false
+  ]
+end
+
+to-report find-nearby-cover-or-alcove [from-p rad]
+  let cands patches in-radius rad with [
+    is-walkable? and
+    (space-type = "alcove" or (space-type = "social" and any? neighbors4 with [space-type = "cover"]))
+  ]
+  if not any? cands [ report nobody ]
+  report min-one-of cands [distance from-p]
+end
+
+; =============================================================================
+; 14. STEP 9 — POLICE TACTICAL RESPONSE (Section 7.9)
+; =============================================================================
+
+to step-police
+  let perp one-of perpetrators
+  let perp-alive? (perp != nobody and [status] of perp != "neutralized")
+  let pp ifelse-value (perp != nobody) [[patch-here] of perp] [nobody]
+  let p-shots ifelse-value (perp != nobody) [[shots-this-tick] of perp] [0]
+
+  ; Clear cordon flags set by police/fire? No — refresh cordoned? cleanly at start of Step 9
+  ask patches [ set cordoned? false ]
+
+  ask police-units with [status != "incapacitated"] [
+    let my-p patch-here
+
+    ; Always defend if perpetrator is directly visible within 30 m LoS
+    if perp-alive? and distance perp <= 30.0 and has-los? my-p pp [
+      engage-perpetrator-as-police perp pp
+      stop
+    ]
+
+    ; 1. Initial arrival staging / freeze-the-scene wait (prep-timer)
+    if prep-timer > 0 [
+      let stg ifelse-value auth-safe-approach-and-security? [
+        ifelse-value (role = "cordon") [staging-north-patch] [staging-south-patch]
+      ] [
+        staging-exposed-patch
+      ]
+      if distance stg > 1.0 [
+        move-toward-patch stg move-speed false false
+      ]
+      set prep-timer prep-timer - 1
+      if prep-timer <= 0 [
+        set status ifelse-value (role = "entry") ["advancing"] ["guarding"]
+      ]
+      stop
+    ]
+
+    ; 2. Role: Cordon (Officer 5 when auth-cordon-and-vma-warning? = true)
+    if role = "cordon" [
+      let cord-p ifelse-value auth-safe-approach-and-security? [staging-north-patch] [patch 6 24]
+      if distance cord-p > 1.0 [
+        move-toward-patch cord-p move-speed false false
+      ]
+      ask patches in-radius 6 with [space-type = "outdoor"] [ set cordoned? true ]
+      set status "guarding"
+      if perpetrator-neutralized? [
+        step-police-post-neutralization my-p
+      ]
+      stop
+    ]
+
+    ; 3. Role: CCP Guard (Officer 6 when auth-safe-approach-and-security? = true)
+    if role = "ccp-guard" [
+      if distance ccp-patch > 2.0 [
+        move-toward-patch ccp-patch move-speed false false
+      ]
+      set status "guarding"
+      stop
+    ]
+
+    ; 4. Post-Neutralization Duties (Sec 7.9.6): room clearing, door unlock & <C>A care
+    if perpetrator-neutralized? [
+      step-police-post-neutralization my-p
+      stop
+    ]
+
+    ; 5. Active Entry / Corridor-Guard Logic (while perpetrator is active)
+    ; Mark patches within 8 m with LoS and dist-perp-actual > 10 as police-cleared?
+    ask patches in-radius 8 with [is-walkable? and dist-perp-actual > 10] [
+      if has-los? my-p self [ set police-cleared? true ]
+    ]
+
+    ; Wave 2 Officer 4 transitions to corridor-guard at portal (33,24) once Social Area is cleared
+    ; and Pair 1 is still active ([Spec Gap: SG-05])
+    if unit-id = 4 and role = "entry" and any? police-units with [pair-id = 1 and status != "incapacitated"] [
+      let social-cleared count social-walkable-patches with [police-cleared?]
+      let perp-in-corr? ([pxcor] of pp >= 34)
+      if perp-in-corr? and social-cleared >= 430 [
+        set role "corridor-guard"
+      ]
+    ]
+    if role = "corridor-guard" [
+      ; Return to active entry if Pair 1 becomes incapacitated
+      ifelse not any? police-units with [pair-id = 1 and status != "incapacitated"] [
+        set role "entry"
+      ] [
+        ifelse distance (patch 33 24) > 1.5 [
+          move-toward-patch (patch 33 24) move-speed false false
+        ] [
+          set status "guarding"
+        ]
+        stop
+      ]
+    ]
+
+    ; Gunshot acoustic triangulation (+-6 m noise) when live 112 relay is OFF or intel stale (Sec 7.5E)
+    if p-shots > 0 and gunshot-audible? my-p pp and (ticks - last-police-visual-tick) > 5 [
+      if (not auth-relay-live-112-updates?) or (ticks - intel-perp-tick > 5) [
+        let gx clamp ([pxcor] of pp + (random 13 - 6)) 11 70
+        let gy clamp ([pycor] of pp + (random 13 - 6)) 8 41
+        let gp patch gx gy
+        if gp != nobody and [is-walkable?] of gp [
+          set intel-perp-patch gp
+          set intel-perp-tick ticks
+          set intel-is-rumor? false
+        ]
+      ]
+    ]
+
+    ; Hands-empty civilian identification delay (Sec 7.9.3)
+    if id-delay-timer > 0 [
+      set id-delay-timer id-delay-timer - 1
+      stop
+    ]
+    let unverif one-of civilians with [
+      health-state != "deceased" and
+      not in-hospital? and
+      not police-verified? and
+      [is-indoor?] of patch-here and
+      distance myself <= 5.0 and
+      has-los? my-p patch-here
+    ]
+    if unverif != nobody [
+      ask unverif [ set police-verified? true ]
+      if not [hands-empty?] of unverif [
+        set id-delay-timer 2
+        stop
+      ]
+    ]
+
+    ; Active door breaching (3 s with Fire facilitation, else 12 s, Sec 7.9.4)
+    if breach-timer > 0 [
+      set breach-timer breach-timer - 1
+      if breach-timer <= 0 and breaching-door-patch != nobody [
+        let rid door-room-id breaching-door-patch
+        ifelse rid > 0 [
+          ask room-door-patches rid [
+            set door-locked? false
+            set door-breached? true
+          ]
+        ] [
+          ask breaching-door-patch [
+            set door-locked? false
+            set door-breached? true
+          ]
+        ]
+        set breaching-door-patch nobody
+      ]
+      stop
+    ]
+
+    ; Tactical pair cohesion (auth-safe-approach-and-security?, <= 4 m spacing, Sec 7.9.2)
+    let my-pair pair-id
+    let partner one-of other police-units with [
+      pair-id = my-pair and
+      role = "entry" and
+      status != "incapacitated" and
+      prep-timer <= 0
+    ]
+    if auth-safe-approach-and-security? and partner != nobody and distance partner > 4.0 [
+      ; Lead (lower unit-id) pauses while trailing partner catches up
+      ifelse unit-id < [unit-id] of partner [
+        stop
+      ] [
+        move-toward-patch ([patch-here] of partner) move-speed false false
+        stop
+      ]
+    ]
+
+    ; Effective movement speed with Fire blueprint speed factor in Corridor Wing (Sec 7.9.4)
+    let eff-spd move-speed
+    if pxcor >= 34 and (not (auth-fire-facilitate-police? and fire-blueprints-shared?)) [
+      set eff-spd move-speed * 0.75
+    ]
+
+    ; Navigation: follow fresh intel (<= 30 s) via dist-perp-intel, else systematic search-waypoints
+    set status "advancing"
+    ifelse intel-perp-patch != nobody and (ticks - intel-perp-tick) <= 30 [
+      ifelse distance intel-perp-patch <= 2.0 [
+        ifelse intel-is-rumor? [
+          ; Clear false rumor intel after 5 s search (Sec 7.9.4, [Spec Gap: SG-03])
+          set rumor-search-timer rumor-search-timer + 1
+          if rumor-search-timer >= 5 [
+            set intel-perp-patch nobody
+            set intel-is-rumor? false
+            set rumor-search-timer 0
+          ]
+        ] [
+          set intel-perp-patch nobody
+        ]
+      ] [
+        ; Breach locked door if intel is inside locked room
+        let adj-locked one-of neighbors4 with [space-type = "door" and door-locked?]
+        if adj-locked != nobody and ([room-id] of intel-perp-patch > 0) and (door-room-id adj-locked = [room-id] of intel-perp-patch) [
+          set breaching-door-patch adj-locked
+          set breach-timer ifelse-value (auth-fire-facilitate-police? and fire-arrived? and fire-blueprints-shared?) [3] [12]
+          stop
+        ]
+        move-along-bfs-field "dist-perp-intel" eff-spd false false false
+      ]
+    ] [
+      ; Systematic clearing waypoints
+      set status "clearing"
+      if empty? search-waypoints [ set search-waypoints build-police-waypoints ]
+      let wp first search-waypoints
+      ; Check if waypoint is a locked door
+      if [space-type] of wp = "door" and [door-locked?] of wp and distance wp <= 1.5 [
+        set breaching-door-patch wp
+        set breach-timer ifelse-value (auth-fire-facilitate-police? and fire-arrived? and fire-blueprints-shared?) [3] [12]
+        stop
+      ]
+      move-toward-patch wp eff-spd false false
+      if distance wp <= 2.0 [
+        set search-waypoints lput wp (but-first search-waypoints)
+      ]
+    ]
+  ]
+end
+
+to engage-perpetrator-as-police [perp pp]
+  set status "engaging"
+  set intel-perp-patch pp
+  set intel-perp-tick ticks
+  set intel-is-rumor? false
+  set last-police-visual-tick ticks
+  set rumor-search-timer 0
+
+  let d distance perp
+  let my-pair pair-id
+  let b-pair 0.0
+  if auth-safe-approach-and-security? [
+    let partner one-of other police-units with [
+      pair-id = my-pair and
+      status != "incapacitated" and
+      distance myself <= 4.0 and
+      has-los? patch-here pp
+    ]
+    if partner != nobody [ set b-pair 0.10 ]
+  ]
+  let p-hit clamp (0.70 * exp (-0.04 * d) + b-pair) 0.10 0.85
+  if random-float 1.0 < p-hit [
+    ask perp [
+      set health health - 50
+      if health <= 0 [
+        set health 0
+        set status "neutralized"
+        set perpetrator-neutralized? true
+        set neutralized-tick ticks
+      ]
+    ]
+  ]
+end
+
+to step-police-post-neutralization [my-p]
+  ; Mark cleared patches during post-neutralization sweep
+  ask patches in-radius 8 with [is-walkable?] [
+    if has-los? my-p self [ set police-cleared? true ]
+  ]
+
+  ; Continue active <C>A treatment
+  if first-aid-timer > 0 [
+    set first-aid-timer first-aid-timer - 1
+    if first-aid-timer <= 0 and assigned-casualty != nobody [
+      if [health-state] of assigned-casualty != "deceased" [
+        apply-ca-care assigned-casualty
+      ]
+      ask assigned-casualty [ if claimed-by = myself [ set claimed-by nobody ] ]
+      set assigned-casualty nobody
+      set status "clearing"
+    ]
+    stop
+  ]
+
+  ; Continue door breach if unlocking resistant classroom
+  if breach-timer > 0 [
+    set breach-timer breach-timer - 1
+    if breach-timer <= 0 and breaching-door-patch != nobody [
+      let rid door-room-id breaching-door-patch
+      ifelse rid > 0 [
+        ask room-door-patches rid [ set door-locked? false set door-breached? true ]
+      ] [
+        ask breaching-door-patch [ set door-locked? false set door-breached? true ]
+      ]
+      set breaching-door-patch nobody
+    ]
+    stop
+  ]
+
+  ; Treat nearby untreated living casualties with <C>A (S-<C>ABCDE, 15 s)
+  if assigned-casualty != nobody [
+    if [health-state] of assigned-casualty = "deceased" or [ca-treated?] of assigned-casualty or [in-hospital?] of assigned-casualty or [at-ccp?] of assigned-casualty [
+      ask assigned-casualty [ if claimed-by = myself [ set claimed-by nobody ] ]
+      set assigned-casualty nobody
+    ]
+  ]
+  if assigned-casualty = nobody [
+    let cands civilians with [
+      (health-state = "red" or health-state = "yellow") and
+      not ca-treated? and
+      not in-hospital? and
+      not at-ccp? and
+      carried-by = nobody and
+      claimed-by = nobody
+    ]
+    if any? cands [
+      let chosen nobody
+      ifelse auth-triage-and-c-abcde-care? [
+        let reds cands with [health-state = "red"]
+        set chosen ifelse-value (any? reds) [min-one-of reds [distance myself]] [min-one-of cands [distance myself]]
+      ] [
+        set chosen min-one-of cands [distance myself]
+      ]
+      if chosen != nobody [
+        set assigned-casualty chosen
+        ask chosen [ set claimed-by myself ]
+      ]
+    ]
+  ]
+  if assigned-casualty != nobody [
+    ifelse distance assigned-casualty <= 1.5 [
+      set status "treating"
+      set first-aid-timer 15
+    ] [
+      set status "advancing"
+      let adj-locked one-of neighbors4 with [space-type = "door" and door-locked?]
+      if adj-locked != nobody and ([room-id] of [patch-here] of assigned-casualty = door-room-id adj-locked) [
+        set breaching-door-patch adj-locked
+        set breach-timer ifelse-value (auth-fire-facilitate-police? and fire-arrived?) [3] [12]
+        stop
+      ]
+      move-toward-patch ([patch-here] of assigned-casualty) move-speed false false
+    ]
+    stop
+  ]
+
+  ; Otherwise clear remaining locked classrooms or patrol indoor sectors
+  let locked-d one-of all-door-patches with [door-locked?]
+  if locked-d != nobody [
+    ifelse distance locked-d <= 1.5 [
+      set breaching-door-patch locked-d
+      set breach-timer ifelse-value (auth-fire-facilitate-police? and fire-arrived?) [3] [12]
+    ] [
+      move-toward-patch locked-d move-speed false false
+    ]
+    stop
+  ]
+end
+
+; =============================================================================
+; 15. STEP 10 — FIRE & RESCUE RESPONSE (Section 7.10A & 7.10C)
+; =============================================================================
+
+to step-fire
+  let perp one-of perpetrators
+  let perp-alive? (perp != nobody and [status] of perp != "neutralized")
+  let pp ifelse-value (perp != nobody) [[patch-here] of perp] [nobody]
+  let coord-ready? auth-windshield-and-rakel? or joint-command-established?
+
+  ; Lookout whistle check first (Firefighter 3, 25 m radius, Sec 7.10A)
+  ask fire-units with [status != "incapacitated" and role = "lookout"] [
+    if perp-alive? and ([dist-perp-actual] of patch-here <= 16 or has-los? patch-here pp) [
+      ask (turtle-set fire-units ems-units) with [status != "incapacitated" and distance myself <= 25.0 and ([is-indoor?] of patch-here or status = "moving-to-casualty")] [
+        set status "retreating"
+      ]
+    ]
+  ]
+
+  ask fire-units with [status != "incapacitated"] [
+    let my-p patch-here
+
+    ; Dynamic Hot-Zone reversion check: immediately retreat if inside Hot Zone
+    if ([zone] of my-p = "hot") and (status != "staging") [
+      set status "retreating"
+    ]
+    if (not auth-warm-zone-joint-extraction?) and ([zone] of my-p != "cold") and ([is-indoor?] of my-p) [
+      set status "retreating"
+    ]
+
+    ; Retreating behavior (carry casualty if already picked up)
+    if status = "retreating" [
+      let ret-spd ifelse-value (carrying-casualty != nobody) [1.3] [2.4]
+      move-along-bfs-field "dist-ccp" ret-spd false false false
+      if carrying-casualty != nobody [
+        ask carrying-casualty [ move-to [patch-here] of myself ]
+        if distance ccp-patch <= 2.0 [
+          deliver-casualty-to-ccp carrying-casualty
+          set carrying-casualty nobody
+          set assigned-casualty nobody
+          set status "staging"
+        ]
+      ]
+      if carrying-casualty = nobody and [zone] of patch-here = "cold" [
+        set status "staging"
+      ]
+      stop
+    ]
+
+    ; Role 1: Cordon & Warn (Firefighter 1)
+    if role = "cordon-warn" [
+      ifelse perpetrator-neutralized? [
+        set role "warm-extract"
+      ] [
+        let cord-p ifelse-value auth-safe-approach-and-security? [staging-north-patch] [patch 7 28]
+        if distance cord-p > 1.0 [
+          move-toward-patch cord-p 2.4 false false
+        ]
+        ask patches in-radius 6 with [space-type = "outdoor"] [ set cordoned? true ]
+        set status "cordoning"
+        stop
+      ]
+    ]
+
+    ; Wait for inter-agency coordination when Rakel/windshield is OFF (+60 s delay)
+    if (not coord-ready?) and (not perpetrator-neutralized?) [
+      let stg ifelse-value auth-safe-approach-and-security? [staging-south-patch] [staging-exposed-patch]
+      if distance stg > 1.5 [ move-toward-patch stg 2.4 false false ]
+      set status "staging"
+      stop
+    ]
+
+    ; Role 2: Breach & Blueprint Support (Firefighter 2)
+    if role = "breach-support" [
+      ; Relay recent civilian witness sightings near entrance to Police
+      if auth-fire-facilitate-police? and perp-alive? and (ticks - last-police-visual-tick > 5) [
+        let wit one-of civilians with [
+          health-state != "deceased" and
+          last-seen-perp-patch != nobody and
+          (ticks - last-seen-perp-tick) <= 10 and
+          distance myself <= 8.0
+        ]
+        if wit != nobody [
+          set intel-perp-patch [last-seen-perp-patch] of wit
+          set intel-perp-tick ticks
+          set intel-is-rumor? false
+        ]
+      ]
+      ifelse perpetrator-neutralized? and (not any? all-door-patches with [door-locked?]) [
+        set role "warm-extract"
+      ] [
+        ; Support police near Warm/Cold border or cleared rooms
+        let pol-tgt one-of police-units with [
+          status != "incapacitated" and
+          role = "entry" and
+          ([zone] of patch-here = "cold" or (auth-warm-zone-joint-extraction? and [zone] of patch-here = "warm"))
+        ]
+        ifelse pol-tgt != nobody [
+          set status "supporting-police"
+          if distance pol-tgt > 3.0 [
+            move-toward-patch ([patch-here] of pol-tgt) 2.4 false (not perpetrator-neutralized?)
+          ]
+        ] [
+          let stg ifelse-value auth-safe-approach-and-security? [staging-south-patch] [staging-exposed-patch]
+          if distance stg > 2.0 [ move-toward-patch stg 2.4 false false ]
+          set status "staging"
+        ]
+        stop
+      ]
+    ]
+
+    ; Role 3: Dedicated Security Lookout (Firefighter 3)
+    if role = "lookout" [
+      ifelse perpetrator-neutralized? [
+        set role "warm-extract"
+      ] [
+        let extractors (turtle-set fire-units ems-units) with [
+          status != "incapacitated" and
+          role = "warm-extract" and
+          [is-indoor?] of patch-here
+        ]
+        ifelse any? extractors [
+          let lead-ext max-one-of extractors [pxcor]
+          if distance lead-ext > 3.0 [
+            move-toward-patch ([patch-here] of lead-ext) 2.4 false true
+          ]
+          set status "supporting-police"
+        ] [
+          let stg ifelse-value auth-safe-approach-and-security? [staging-south-patch] [staging-exposed-patch]
+          if distance stg > 2.0 [ move-toward-patch stg 2.4 false false ]
+          set status "staging"
+        ]
+        stop
+      ]
+    ]
+
+    ; Role 4: Warm/Cold-Zone Extraction (Firefighters 4-5, plus transitioned roles)
+    step-extraction-responder my-p
+  ]
+end
+
+; Shared Warm/Cold-Zone casualty selection, <C>A care & extraction to CCP (Sec 7.10C)
+to step-extraction-responder [my-p]
+  let allow-warm? auth-warm-zone-joint-extraction?
+
+  ; 1. Currently carrying casualty -> carry directly to Outer CCP ([Spec Gap: SG-09])
+  if carrying-casualty != nobody [
+    let cc carrying-casualty
+    ifelse [health-state] of cc = "deceased" or [in-hospital?] of cc [
+      set carrying-casualty nobody
+      set assigned-casualty nobody
+      set status "staging"
+    ] [
+      set status "carrying-casualty"
+      move-along-bfs-field "dist-ccp" 1.3 false false false
+      ask cc [ move-to [patch-here] of myself ]
+      if distance ccp-patch <= 2.0 [
+        deliver-casualty-to-ccp cc
+        set carrying-casualty nobody
+        set assigned-casualty nobody
+        set status "staging"
+      ]
+    ]
+    stop
+  ]
+
+  ; 2. Active on-scene care timer (<C>A 15 s, slow care 45 s, or wasted deceased check 5 s)
+  if care-timer > 0 [
+    set care-timer care-timer - 1
+    if care-timer <= 0 [
+      let ac assigned-casualty
+      if ac != nobody [
+        ifelse [health-state] of ac = "deceased" [
+          ; Wasted 5 s checking deceased when triage OFF
+          ask ac [
+            set triaged? true
+            if claimed-by = myself [ set claimed-by nobody ]
+          ]
+          set assigned-casualty nobody
+          set status "staging"
+        ] [
+          ifelse auth-triage-and-c-abcde-care? [
+            apply-ca-care ac
+          ] [
+            ; Slow 45 s full on-scene stabilization when triage/CA policy OFF
+            apply-ca-care ac
+            apply-full-abcde-care ac
+          ]
+          ; Pick up casualty and carry to Outer CCP
+          set carrying-casualty ac
+          ask ac [
+            set carried-by myself
+            set action-state "being-carried"
+          ]
+          set status "carrying-casualty"
+        ]
+      ]
+    ]
+    stop
+  ]
+
+  ; 3. Validate existing target casualty
+  if assigned-casualty != nobody [
+    let ac assigned-casualty
+    let zp [zone] of [patch-here] of ac
+    let zone-ok? (zp = "cold") or (allow-warm? and zp = "warm")
+    if (not zone-ok?) or [in-hospital?] of ac or [at-ccp?] of ac or ([carried-by] of ac != nobody) or
+       (auth-triage-and-c-abcde-care? and [health-state] of ac = "deceased") or
+       ((not auth-triage-and-c-abcde-care?) and [health-state] of ac = "deceased" and [triaged?] of ac) [
+      ask ac [ if claimed-by = myself [ set claimed-by nobody ] ]
+      set assigned-casualty nobody
+    ]
+  ]
+
+  ; 4. Select next casualty in permitted zone (Sec 7.10C.2)
+  if assigned-casualty = nobody [
+    let chosen select-next-extraction-casualty allow-warm?
+    if chosen != nobody [
+      set assigned-casualty chosen
+      ask chosen [ set claimed-by myself ]
+    ]
+  ]
+
+  ; 5. Move toward assigned casualty or stage at CCP
+  ifelse assigned-casualty != nobody [
+    let ac assigned-casualty
+    set status "moving-to-casualty"
+    ifelse distance ac <= 1.5 [
+      ifelse [health-state] of ac = "deceased" [
+        ; Only reachable when auth-triage-and-c-abcde-care? = false (wasted 5 s check)
+        set care-timer 5
+        set status ifelse-value is-fire-unit? self ["treating-ca"] ["triaging"]
+      ] [
+        ifelse auth-triage-and-c-abcde-care? [
+          ifelse [ca-treated?] of ac [
+            set carrying-casualty ac
+            ask ac [
+              set carried-by myself
+              set action-state "being-carried"
+            ]
+            set status "carrying-casualty"
+          ] [
+            set care-timer 15
+            set status ifelse-value is-fire-unit? self ["treating-ca"] ["treating"]
+          ]
+        ] [
+          ifelse [full-abcde-treated?] of ac [
+            set carrying-casualty ac
+            ask ac [
+              set carried-by myself
+              set action-state "being-carried"
+            ]
+            set status "carrying-casualty"
+          ] [
+            set care-timer 45
+            set status ifelse-value is-fire-unit? self ["treating-ca"] ["treating"]
+          ]
+        ]
+      ]
+    ] [
+      move-toward-patch ([patch-here] of ac) 2.4 false (not perpetrator-neutralized?)
+    ]
+  ] [
+    let stg ifelse-value auth-safe-approach-and-security? [staging-south-patch] [staging-exposed-patch]
+    if distance stg > 2.0 [
+      move-toward-patch stg 2.4 false false
+    ]
+    set status "staging"
+  ]
+end
+
+to-report select-next-extraction-casualty [allow-warm?]
+  let pool civilians with [
+    not in-hospital? and
+    not at-ccp? and
+    carried-by = nobody and
+    claimed-by = nobody and
+    (([zone] of patch-here = "cold") or (allow-warm? and [zone] of patch-here = "warm"))
+  ]
+  ifelse auth-triage-and-c-abcde-care? [
+    ; Ignore deceased completely; priority: (1) untreated red, (2) treated red, (3) untreated yellow, (4) treated yellow
+    let p1 pool with [health-state = "red" and not ca-treated?]
+    if any? p1 [ report min-one-of p1 [distance myself] ]
+    let p2 pool with [health-state = "red" and ca-treated?]
+    if any? p2 [ report min-one-of p2 [distance myself] ]
+    let p3 pool with [health-state = "yellow" and not ca-treated?]
+    if any? p3 [ report min-one-of p3 [distance myself] ]
+    let p4 pool with [health-state = "yellow" and ca-treated?]
+    if any? p4 [ report min-one-of p4 [distance myself] ]
+    report nobody
+  ] [
+    ; Untriaged: nearest injured or unchecked deceased
+    let p-all pool with [
+      health-state = "red" or health-state = "yellow" or (health-state = "deceased" and not triaged?)
+    ]
+    if any? p-all [ report min-one-of p-all [distance myself] ]
+    report nobody
+  ]
+end
+
+to apply-ca-care [civ]
+  ask civ [
+    set triaged? true
+    if not ca-treated? [
+      set ca-treated? true
+      set ca-tick ticks
+      set casualties-treated-ca casualties-treated-ca + 1
+    ]
+    if not full-abcde-treated? [
+      if health-state = "red" [ set deterioration-rate 0.30 ]
+      if health-state = "yellow" [ set deterioration-rate 0.10 ]
+    ]
+  ]
+end
+
+to apply-full-abcde-care [civ]
+  ask civ [
+    set full-abcde-treated? true
+    if health-state = "red" [ set deterioration-rate 0.15 ]
+    if health-state = "yellow" [ set deterioration-rate 0.05 ]
+  ]
+end
+
+to deliver-casualty-to-ccp [civ]
+  ask civ [
+    move-to ccp-patch
+    set carried-by nobody
+    set claimed-by nobody
+    set evacuated? true
+    if not at-ccp? [
+      set at-ccp? true
+      set ccp-arrival-tick ticks
+      set casualties-at-ccp casualties-at-ccp + 1
+    ]
+    if health-state != "deceased" [
+      set action-state "waiting-rescue"
+    ]
+  ]
+end
+
+; =============================================================================
+; 16. STEP 11 — EMS TRIAGE, CCP CARE & AMBULANCE TRANSPORT (Section 7.10B-C)
+; =============================================================================
+
+to step-ems
+  let coord-ready? auth-windshield-and-rakel? or joint-command-established?
+
+  ask ems-units with [status != "incapacitated"] [
+    let my-p patch-here
+
+    ; Dynamic Hot-Zone retreat check
+    if ([zone] of my-p = "hot") and (status != "staging") [
+      set status "retreating"
+    ]
+    if (not auth-warm-zone-joint-extraction?) and ([zone] of my-p != "cold") and ([is-indoor?] of my-p) [
+      set status "retreating"
+    ]
+
+    if status = "retreating" [
+      let ret-spd ifelse-value (carrying-casualty != nobody) [1.3] [2.4]
+      move-along-bfs-field "dist-ccp" ret-spd false false false
+      if carrying-casualty != nobody [
+        ask carrying-casualty [ move-to [patch-here] of myself ]
+        if distance ccp-patch <= 2.0 [
+          deliver-casualty-to-ccp carrying-casualty
+          set carrying-casualty nobody
+          set assigned-casualty nobody
+          set status "staging"
+        ]
+      ]
+      if carrying-casualty = nobody and [zone] of patch-here = "cold" [
+        set status "staging"
+      ]
+      stop
+    ]
+
+    ; Role 1: Medical Lead (Medic 1)
+    if role = "medical-lead" [
+      let stg ifelse-value auth-safe-approach-and-security? [ccp-patch] [staging-exposed-patch]
+      ifelse distance stg > 1.5 [
+        move-toward-patch stg 2.4 false false
+      ] [
+        if auth-triage-and-c-abcde-care? and (not medical-direction-active?) and ticks >= (ems-dispatch-tick + 190) [
+          set medical-direction-active? true
+        ]
+        ; Once positioned at CCP, assist with CCP care/triage
+        if distance ccp-patch <= 2.0 [
+          step-ems-ccp-care
+        ]
+      ]
+      stop
+    ]
+
+    ; Role 2: Embedded Warm-Zone Joint Extraction Medics (Medics 2-3)
+    if role = "warm-extract" [
+      if (not coord-ready?) and (not perpetrator-neutralized?) [
+        let stg ifelse-value auth-safe-approach-and-security? [ccp-patch] [staging-exposed-patch]
+        if distance stg > 1.5 [ move-toward-patch stg 2.4 false false ]
+        set status "staging"
+        stop
+      ]
+      step-extraction-responder my-p
+      stop
+    ]
+
+    ; Role 3: Outer CCP Care & Ambulance Loading (Medics 4-8)
+    if role = "ccp-care" [
+      ifelse distance ccp-patch > 2.0 [
+        move-toward-patch ccp-patch 2.4 false false
+      ] [
+        step-ems-ccp-care
+      ]
+      stop
+    ]
+  ]
+
+  ; Step 3: Ambulance Hospital Transport dispatch at Outer CCP (Sec 7.10C.3)
+  dispatch-ambulances-from-ccp
+end
+
+to step-ems-ccp-care
+  ; Continue active CCP triage/stabilization timer
+  if care-timer > 0 [
+    set care-timer care-timer - 1
+    if care-timer <= 0 and assigned-casualty != nobody [
+      let ac assigned-casualty
+      if [health-state] of ac != "deceased" and (not [in-hospital?] of ac) [
+        ifelse status = "triaging" [
+          ask ac [ set triaged? true ]
+        ] [
+          if not [ca-treated?] of ac [ apply-ca-care ac ]
+          apply-full-abcde-care ac
+        ]
+      ]
+      ask ac [ if claimed-by = myself [ set claimed-by nobody ] ]
+      set assigned-casualty nobody
+      set status "staging"
+    ]
+    stop
+  ]
+
+  ; Find living casualty at CCP needing triage, <C>A, or Step 2 <C>ABCDE stabilization
+  let ccp-waiting civilians with [
+    at-ccp? and
+    not in-hospital? and
+    (health-state = "red" or health-state = "yellow") and
+    (not full-abcde-treated?) and
+    claimed-by = nobody
+  ]
+  if not any? ccp-waiting [
+    set status "staging"
+    stop
+  ]
+
+  let tgt nobody
+  ifelse auth-triage-and-c-abcde-care? [
+    let reds ccp-waiting with [health-state = "red"]
+    set tgt ifelse-value (any? reds) [min-one-of reds [survival-timer]] [min-one-of ccp-waiting [survival-timer]]
+  ] [
+    set tgt min-one-of ccp-waiting [ccp-arrival-tick]
+  ]
+
+  if tgt != nobody [
+    set assigned-casualty tgt
+    ask tgt [ set claimed-by myself ]
+    ifelse auth-triage-and-c-abcde-care? and (not [triaged?] of tgt) [
+      set status "triaging"
+      set care-timer 5
+    ] [
+      set status "treating"
+      ; 30 s Step 2 <C>ABCDE at CCP (plus 15 s if self-evacuated yellow had no <C>A yet -> 30 s covers full stabilization)
+      set care-timer ifelse-value auth-triage-and-c-abcde-care? [30] [45]
+    ]
+  ]
+end
+
+to dispatch-ambulances-from-ccp
+  while [ambulances-available > 0] [
+    let ready-civs civilians with [
+      at-ccp? and
+      not in-hospital? and
+      (health-state = "red" or health-state = "yellow") and
+      full-abcde-treated?
+    ]
+    if not any? ready-civs [ stop ]
+
+    let load-civ nobody
+    ifelse auth-triage-and-c-abcde-care? [
+      let reds ready-civs with [health-state = "red"]
+      set load-civ ifelse-value (any? reds) [min-one-of reds [survival-timer]] [min-one-of ready-civs [survival-timer]]
+    ] [
+      ; FIFO loading when triage OFF ([Spec Gap: SG-13])
+      set load-civ min-one-of ready-civs [ccp-arrival-tick]
+    ]
+
+    if load-civ = nobody [ stop ]
+    ask load-civ [
+      set in-hospital? true
+      set at-ccp? false
+      set hospital-tick ticks
+      set deterioration-rate 0
+      set action-state "evacuated"
+      set claimed-by nobody
+      hide-turtle
+    ]
+    set casualties-in-hospital casualties-in-hospital + 1
+    set ambulances-available ambulances-available - 1
+    set ambulance-return-queue lput (ticks + 360) ambulance-return-queue
+  ]
+end
+
+; =============================================================================
+; 17. STEP 12 — CASUALTY TRAUMA PHYSIOLOGY (Section 7.7.3)
+; =============================================================================
+
+to step-casualty-physiology
+  ask civilians with [(health-state = "red" or health-state = "yellow") and not in-hospital?] [
+    set survival-timer survival-timer - deterioration-rate
+    if survival-timer <= 0 [
+      set survival-timer 0
+      set health-state "deceased"
+      set action-state "deceased"
+      set preventable-death? true
+      set deterioration-rate 0
+      release-on-casualty-death self
+    ]
+  ]
+end
+
+; =============================================================================
+; 18. STEP 13 — VISUALS, METRICS & CLOCK (Appendix B.4 & Section 4.11)
+; =============================================================================
+
+to update-visuals-and-metrics
+  update-visuals
+  tick
+end
+
+to update-visuals
+  ; Fast patch coloring per Appendix B.4 using precomputed base-pcolor
+  ask all-door-patches [
+    set pcolor ifelse-value door-locked? [13] [25]
+  ]
+  ask outdoor-patches [
+    ifelse self = ccp-patch [
+      set pcolor 67
+    ] [
+      ifelse cordoned? [
+        set pcolor 55
+      ] [
+        set pcolor ifelse-value (zone = "hot") [18.5] [58]
+      ]
+    ]
+  ]
+  ask indoor-walkable-patches with [space-type != "door" and space-type != "exit"] [
+    ifelse zone = "hot" [
+      set pcolor ifelse-value (space-type = "corridor") [17.5] [18.5]
+    ] [
+      ifelse zone = "warm" [
+        set pcolor ifelse-value (space-type = "corridor") [37.5] [38.5]
+      ] [
+        set pcolor base-pcolor
+      ]
+    ]
+  ]
+
+  ; Turtle visuals per Appendix B.4
+  ask perpetrators [
+    ifelse status = "neutralized" [
+      set shape "x"
+      set color gray
+      set size 1.4
+    ] [
+      set shape "person"
+      set color red
+      set size 1.5
+    ]
+  ]
+
+  ask civilians [
+    ifelse in-hospital? [
+      hide-turtle
+    ] [
+      show-turtle
+      ifelse health-state = "deceased" [
+        set shape "x"
+        set color gray - 2
+        set size 1.0
+      ] [
+        set shape "person"
+        ifelse health-state = "red" [
+          set color red + 1
+          set size 1.15
+        ] [
+          ifelse health-state = "yellow" [
+            set color yellow
+            set size 1.1
+          ] [
+            ifelse evacuated? or action-state = "turned-away" [
+              set color green
+              set size 1.0
+            ] [
+              ifelse action-state = "hidden" [
+                set color sky
+                set size 0.9
+              ] [
+                set color ifelse-value (civ-origin = "bystander") [white] [blue + 2]
+                set size 1.0
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+  ask police-units [
+    ifelse status = "incapacitated" [
+      set shape "x"
+      set color gray
+    ] [
+      set shape "person police"
+      set color blue - 2
+    ]
+  ]
+
+  ask fire-units [
+    ifelse status = "incapacitated" [
+      set shape "x"
+      set color gray
+    ] [
+      set shape "person"
+      set color orange
+    ]
+  ]
+
+  ask ems-units [
+    ifelse status = "incapacitated" [
+      set shape "x"
+      set color gray
+    ] [
+      set shape "person ems"
+      set color lime
+    ]
+  ]
+end
+
+; =============================================================================
+; 19. STEP 14 — STOPPING CONDITION (Section 7.11)
+; =============================================================================
+
+to-report check-stop-condition?
+  if ticks >= max-ticks [ report true ]
+  if perpetrator-neutralized? = true
+     and (not any? civilians with [(health-state = "red" or health-state = "yellow") and not in-hospital?])
+     and (not any? civilians with [health-state = "uninjured" and ([is-indoor?] of patch-here) and action-state != "hidden"]) [
+    report true
+  ]
+  report false
+end
+
+; =============================================================================
+; 20. OBSERVATION REPORTERS (Section 4.11)
+; Guarded so Interface Monitors evaluate safely before setup is pressed.
+; =============================================================================
+
+to-report count-deceased
+  report count civilians with [health-state = "deceased"]
+end
+
+to-report count-preventable-deaths
+  report count civilians with [health-state = "deceased" and preventable-death?]
+end
+
+to-report count-injured-survived
+  report count civilians with [in-hospital?]
+end
+
+to-report count-uninjured-evacuated
+  report count civilians with [
+    health-state = "uninjured" and
+    (evacuated? or (perpetrator-neutralized? = true and action-state = "hidden"))
+  ]
+end
+
+to-report count-responder-casualties
+  report responder-casualties
+end
+
+to-report time-to-first-112
+  ifelse is-number? first-112-tick and is-number? attack-start-tick and first-112-tick >= 0 and attack-start-tick >= 0 and attack-started? = true [
+    report first-112-tick - attack-start-tick
+  ] [
+    report -1
+  ]
+end
+
+to-report time-to-neutralization
+  ifelse perpetrator-neutralized? = true and is-number? neutralized-tick and is-number? attack-start-tick and neutralized-tick >= 0 and attack-start-tick >= 0 [
+    report neutralized-tick - attack-start-tick
+  ] [
+    report -1
+  ]
+end
+
+to-report mean-time-to-ca
+  let treated civilians with [ca-tick >= 0 and injury-tick >= 0]
+  ifelse any? treated [
+    report mean [ca-tick - injury-tick] of treated
+  ] [
+    report 0
+  ]
+end
+
+to-report mean-time-to-hospital
+  let transp civilians with [hospital-tick >= 0 and injury-tick >= 0]
+  ifelse any? transp [
+    report mean [hospital-tick - injury-tick] of transp
+  ] [
+    report 0
+  ]
+end
+
+to-report calls-112-drop-rate
+  let tot calls-112-connected + calls-112-dropped
+  ifelse tot > 0 [
+    report calls-112-dropped / tot
+  ] [
+    report 0
+  ]
+end
+
+; Plot helper reporters (safe at tick 0)
+to-report count-uninjured-indoors
+  report count civilians with [health-state = "uninjured" and ([is-indoor?] of patch-here) and action-state != "hidden"]
+end
+
+to-report count-sheltered-hidden
+  report count civilians with [action-state = "hidden" and health-state != "deceased"]
+end
+
+to-report count-evacuated-safe
+  report count civilians with [evacuated? and health-state = "uninjured"]
+end
+
+to-report count-injured-red
+  report count civilians with [health-state = "red" and not in-hospital?]
+end
+
+to-report count-injured-yellow
+  report count civilians with [health-state = "yellow" and not in-hospital?]
+end
+
+to-report count-untreated-injured
+  report count civilians with [(health-state = "red" or health-state = "yellow") and (not ca-treated?) and (not in-hospital?)]
+end
+]]></code>
+  <widgets>
+    <!-- Left Column: Simulation, Map & Reproducibility Controls -->
+    <button x="10" y="10" height="35" disableUntilTicks="false" forever="false" kind="Observer" width="70" display="setup">setup</button>
+    <button x="85" y="10" height="35" disableUntilTicks="true" forever="true" kind="Observer" width="70" display="go">go</button>
+    <button x="160" y="10" height="35" disableUntilTicks="true" forever="false" kind="Observer" width="70" display="step">go</button>
+
+    <note x="10" y="52" backgroundDark="0" fontSize="11" width="220" markdown="false" height="18" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Map &amp; Reproducibility Controls</note>
+    <switch x="10" y="74" height="33" on="false" variable="use-crooked-corridor?" width="220" display="use-crooked-corridor?"></switch>
+    <switch x="10" y="112" height="33" on="true" variable="use-fixed-seed?" width="220" display="use-fixed-seed?"></switch>
+    <input x="10" multiline="false" y="150" height="55" variable="seed-value" type="number" width="220">42</input>
+    <slider x="10" step="10" y="212" max="200" width="220" display="num-civilians" height="50" min="40" direction="Horizontal" default="120.0" variable="num-civilians"></slider>
+    <slider x="10" step="0.05" y="268" max="0.5" width="220" display="bystander-arrival-rate" height="50" min="0.0" direction="Horizontal" default="0.15" variable="bystander-arrival-rate"></slider>
+    <slider x="10" step="60" y="324" max="1800" width="220" display="max-ticks" height="50" min="600" direction="Horizontal" default="1200.0" variable="max-ticks" units="s"></slider>
+
+    <note x="10" y="384" backgroundDark="0" fontSize="11" width="220" markdown="false" height="18" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Incident Diagnostics</note>
+    <monitor x="10" precision="0" y="406" height="50" fontSize="11" width="108" display="bystanders-turned">bystanders-turned-away</monitor>
+    <monitor x="122" precision="0" y="406" height="50" fontSize="11" width="108" display="shots-fired">total-shots-fired</monitor>
+    <monitor x="10" precision="0" y="462" height="50" fontSize="11" width="108" display="ambulances-avail">ambulances-available</monitor>
+    <monitor x="122" precision="0" y="462" height="50" fontSize="11" width="108" display="112-connected">calls-112-connected</monitor>
+    <monitor x="10" precision="0" y="518" height="50" fontSize="11" width="108" display="pdv-confirm-t">pdv-confirmed-tick</monitor>
+    <monitor x="122" precision="0" y="518" height="50" fontSize="11" width="108" display="windshield-sent">windshield-report-sent?</monitor>
+
+    <!-- Center: 2D World View (80 x 50, non-wrapping) -->
+    <view x="245" wrappingAllowedX="false" y="10" frameRate="30.0" minPycor="0" height="454" showTickCounter="true" patchSize="9.0" fontSize="10" wrappingAllowedY="false" width="724" tickCounterLabel="ticks" maxPycor="49" updateMode="1" maxPxcor="79" minPxcor="0"></view>
+
+    <!-- Center: Key Outcome Monitors (Section 4.11 & Appendix B.3) -->
+    <monitor x="245" precision="0" y="472" height="50" fontSize="11" width="116" display="active-seed">active-seed</monitor>
+    <monitor x="366" precision="0" y="472" height="50" fontSize="11" width="116" display="deceased">count-deceased</monitor>
+    <monitor x="487" precision="0" y="472" height="50" fontSize="11" width="116" display="preventable-deaths">count-preventable-deaths</monitor>
+    <monitor x="608" precision="0" y="472" height="50" fontSize="11" width="116" display="injured-survived">count-injured-survived</monitor>
+    <monitor x="729" precision="0" y="472" height="50" fontSize="11" width="116" display="uninj-evacuated">count-uninjured-evacuated</monitor>
+    <monitor x="850" precision="0" y="472" height="50" fontSize="11" width="119" display="responder-cas">count-responder-casualties</monitor>
+
+    <monitor x="245" precision="1" y="528" height="50" fontSize="11" width="116" display="time-to-1st-112">time-to-first-112</monitor>
+    <monitor x="366" precision="1" y="528" height="50" fontSize="11" width="116" display="time-to-neutralize">time-to-neutralization</monitor>
+    <monitor x="487" precision="1" y="528" height="50" fontSize="11" width="116" display="mean-time-to-CA">mean-time-to-ca</monitor>
+    <monitor x="608" precision="1" y="528" height="50" fontSize="11" width="116" display="mean-time-hosp">mean-time-to-hospital</monitor>
+    <monitor x="729" precision="3" y="528" height="50" fontSize="11" width="116" display="112-drop-rate">calls-112-drop-rate</monitor>
+    <monitor x="850" precision="0" y="528" height="50" fontSize="11" width="119" display="phone-compromises">phone-compromise-events</monitor>
+
+    <!-- Center: 4 Interface Plots (Section 4.11) -->
+    <plot x="245" autoPlotX="true" yMax="120.0" autoPlotY="true" yAxis="Civilians" y="586" xMin="0.0" height="190" legend="true" xMax="300.0" yMin="0.0" width="357" xAxis="Ticks (s)" display="Civilian Status Over Time">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Uninj Indoors" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot count-uninjured-indoors</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Hidden" color="-11221820" legend="true">
+        <setup></setup>
+        <update>plot count-sheltered-hidden</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Evac Safe" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot count-evacuated-safe</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Red" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot count-injured-red</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Yellow" color="-955883" legend="true">
+        <setup></setup>
+        <update>plot count-injured-yellow</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Hospital" color="-5825686" legend="true">
+        <setup></setup>
+        <update>plot count-injured-survived</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Deceased" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot count-deceased</update>
+      </pen>
+    </plot>
+
+    <plot x="612" autoPlotX="true" yMax="50.0" autoPlotY="true" yAxis="Casualties" y="586" xMin="0.0" height="190" legend="true" xMax="300.0" yMin="0.0" width="357" xAxis="Ticks (s)" display="Care-Chain Progress (Vardkedjan)">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Untreated" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot count-untreated-injured</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="&lt;C&gt;A Treated" color="-955883" legend="true">
+        <setup></setup>
+        <update>plot casualties-treated-ca</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="At CCP" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot casualties-at-ccp</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="In Hospital" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot casualties-in-hospital</update>
+      </pen>
+    </plot>
+
+    <plot x="245" autoPlotX="true" yMax="60.0" autoPlotY="true" yAxis="Calls" y="784" xMin="0.0" height="185" legend="true" xMax="300.0" yMin="0.0" width="357" xAxis="Ticks (s)" display="Cellular Network Load vs. 112 Drops">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Network Load" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot network-load</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Capacity" color="-7500403" legend="true">
+        <setup></setup>
+        <update>plot network-capacity</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="112 Drops (cum)" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot calls-112-dropped</update>
+      </pen>
+    </plot>
+
+    <plot x="612" autoPlotX="true" yMax="1550.0" autoPlotY="true" yAxis="Indoor Patches" y="784" xMin="0.0" height="185" legend="true" xMax="300.0" yMin="0.0" width="357" xAxis="Ticks (s)" display="Zone Dynamics">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Hot Zone" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot count patches with [is-indoor? and zone = "hot"]</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Warm Zone" color="-955883" legend="true">
+        <setup></setup>
+        <update>plot count patches with [is-indoor? and zone = "warm"]</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Cold Zone" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot count patches with [is-indoor? and zone = "cold"]</update>
+      </pen>
+    </plot>
+
+    <!-- Right Panel Column 1: 14 Civilian Policy Switches [CIV] (Section 2.2B) -->
+    <note x="980" y="10" backgroundDark="0" fontSize="11" width="230" markdown="false" height="18" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Civilian Policy Switches [CIV]</note>
+    <switch x="980" y="34" height="33" on="true" variable="civ-immediate-action?" width="230" display="civ-immediate-action?"></switch>
+    <switch x="980" y="71" height="33" on="true" variable="civ-flee?" width="230" display="civ-flee?"></switch>
+    <switch x="980" y="108" height="33" on="true" variable="civ-avoid-crowds?" width="230" display="civ-avoid-crowds?"></switch>
+    <switch x="980" y="145" height="33" on="true" variable="civ-seek-shelter?" width="230" display="civ-seek-shelter?"></switch>
+    <switch x="980" y="182" height="33" on="true" variable="civ-silence-phones?" width="230" display="civ-silence-phones?"></switch>
+    <switch x="980" y="219" height="33" on="true" variable="civ-structured-112-alarm?" width="230" display="civ-structured-112-alarm?"></switch>
+    <switch x="980" y="256" height="33" on="true" variable="civ-warn-others?" width="230" display="civ-warn-others?"></switch>
+    <switch x="980" y="293" height="33" on="true" variable="civ-help-others?" width="230" display="civ-help-others?"></switch>
+    <switch x="980" y="330" height="33" on="true" variable="civ-avoid-network-overload?" width="230" display="civ-avoid-network-overload?"></switch>
+    <switch x="980" y="367" height="33" on="true" variable="civ-follow-authority-orders?" width="230" display="civ-follow-authority-orders?"></switch>
+    <switch x="980" y="404" height="33" on="true" variable="civ-no-unconfirmed-info?" width="230" display="civ-no-unconfirmed-info?"></switch>
+    <switch x="980" y="441" height="33" on="true" variable="civ-empty-hands-for-police?" width="230" display="civ-empty-hands-for-police?"></switch>
+    <switch x="980" y="478" height="33" on="true" variable="civ-know-emergency-exits?" width="230" display="civ-know-emergency-exits?"></switch>
+    <switch x="980" y="515" height="33" on="true" variable="civ-report-suspicious-early?" width="230" display="civ-report-suspicious-early?"></switch>
+
+    <!-- Right Panel Column 2: 9 Authority Policy Switches [AUTH] (Section 2.2C) -->
+    <note x="1220" y="10" backgroundDark="0" fontSize="11" width="245" markdown="false" height="18" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Authority Policy Switches [AUTH]</note>
+    <switch x="1220" y="34" height="33" on="true" variable="auth-prio-dispatch-all-agencies?" width="245" display="auth-prio-dispatch-all-agencies?"></switch>
+    <switch x="1220" y="71" height="33" on="true" variable="auth-relay-live-112-updates?" width="245" display="auth-relay-live-112-updates?"></switch>
+    <switch x="1220" y="108" height="33" on="true" variable="auth-windshield-and-rakel?" width="245" display="auth-windshield-and-rakel?"></switch>
+    <switch x="1220" y="145" height="33" on="true" variable="auth-safe-approach-and-security?" width="245" display="auth-safe-approach-and-security?"></switch>
+    <switch x="1220" y="182" height="33" on="true" variable="auth-immediate-police-entry?" width="245" display="auth-immediate-police-entry?"></switch>
+    <switch x="1220" y="219" height="33" on="true" variable="auth-cordon-and-vma-warning?" width="245" display="auth-cordon-and-vma-warning?"></switch>
+    <switch x="1220" y="256" height="33" on="true" variable="auth-fire-facilitate-police?" width="245" display="auth-fire-facilitate-police?"></switch>
+    <switch x="1220" y="293" height="33" on="true" variable="auth-warm-zone-joint-extraction?" width="245" display="auth-warm-zone-joint-extraction?"></switch>
+    <switch x="1220" y="330" height="33" on="true" variable="auth-triage-and-c-abcde-care?" width="245" display="auth-triage-and-c-abcde-care?"></switch>
+
+    <note x="1220" y="380" backgroundDark="0" fontSize="11" width="245" markdown="false" height="170" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Legend:
+Patches: Black=Wall, Brown=Cover,
+Lime=Exit, Orange/DarkRed=Door,
+Red tint=Hot, Yellow tint=Warm.
+Agents: Red=Perpetrator,
+Blue/White=Uninjured, Sky=Hidden,
+Green=Evacuated, Yellow/Red=Injured,
+Gray X=Deceased, Navy=Police,
+Orange=Fire/Rescue, Lime+=EMS.</note>
+  </widgets>
+  <info><![CDATA[## WHAT IS IT?
+
+This NetLogo 7.0.4 agent-based model implements the **University Firearm PDV (Pågående dödligt våld i publik miljö) Incident ABM** directly from `ODD_Specification_v1.md` (Grimm et al., 2020 ODD protocol).
+
+It enables comparative evaluation of:
+1. **14 Civilian Self-Protection Policies** (*Fly – Sök skydd – Larma*, `civ-*?` switches).
+2. **9 Multi-Agency Authority Response Policies** (*Samverkan vid PDV*, `auth-*?` switches).
+3. **Architectural Corridor Geometry:** Map A (`use-crooked-corridor? = false`, Straight Corridor) vs. Map B (`use-crooked-corridor? = true`, Crooked Corridor with 4 Recessed Alcoves) sharing an identical 80x50 world, Big Social Area, 4 exits, and 6 classrooms.
+
+## HOW TO USE IT
+
+1. Choose Map A or Map B with `use-crooked-corridor?`.
+2. For exact reproducibility, keep `use-fixed-seed? = true` and set `seed-value` (or turn it OFF and record `active-seed`).
+3. Toggle any subset of Civilian (`[CIV]`) and Authority (`[AUTH]`) policy switches.
+4. Click `setup`, then `go` (or `step` for single-second increments).
+5. Use **Tools -> BehaviorSpace** to run the preconfigured paired map/policy ablation experiment template.
+]]></info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="person police" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="20" marked="true" color="-1920102913" diameter="75" filled="true"></circle>
+      <rectangle endX="195" startY="5" marked="false" color="-1" endY="25" startX="100" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="95"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="95"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="95"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="110"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="95"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="110"></point>
+      </polygon>
+      <circle x="155" y="115" marked="false" color="-303222273" diameter="22" filled="true"></circle>
+    </shape>
+    <shape name="person ems" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+      <rectangle endX="160" startY="112" marked="false" color="-1" endY="172" startX="140" filled="true"></rectangle>
+      <rectangle endX="180" startY="132" marked="false" color="-1" endY="152" startX="120" filled="true"></rectangle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup
+repeat 100 [ go ]</previewCommands>
+  <experiments>
+    <experiment name="Baseline_MapA_vs_MapB" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1200">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>check-stop-condition?</exitCondition>
+      <metrics>
+        <metric>active-seed</metric>
+        <metric>ticks</metric>
+        <metric>count-deceased</metric>
+        <metric>count-preventable-deaths</metric>
+        <metric>count-injured-survived</metric>
+        <metric>count-uninjured-evacuated</metric>
+        <metric>count-responder-casualties</metric>
+        <metric>time-to-first-112</metric>
+        <metric>time-to-neutralization</metric>
+        <metric>mean-time-to-ca</metric>
+        <metric>mean-time-to-hospital</metric>
+        <metric>calls-112-drop-rate</metric>
+        <metric>phone-compromise-events</metric>
+        <metric>bystanders-turned-away</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="use-fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="use-crooked-corridor?">
+          <value value="false"></value>
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed-value" first="1" step="1" last="5"></steppedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="Policy_Ablation_Template" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1200">
+      <setup>setup</setup>
+      <go>go</go>
+      <exitCondition>check-stop-condition?</exitCondition>
+      <metrics>
+        <metric>active-seed</metric>
+        <metric>ticks</metric>
+        <metric>count-deceased</metric>
+        <metric>count-preventable-deaths</metric>
+        <metric>count-injured-survived</metric>
+        <metric>count-uninjured-evacuated</metric>
+        <metric>count-responder-casualties</metric>
+        <metric>time-to-first-112</metric>
+        <metric>time-to-neutralization</metric>
+        <metric>mean-time-to-ca</metric>
+        <metric>mean-time-to-hospital</metric>
+        <metric>calls-112-drop-rate</metric>
+        <metric>phone-compromise-events</metric>
+        <metric>bystanders-turned-away</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="use-fixed-seed?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="use-crooked-corridor?">
+          <value value="false"></value>
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="auth-immediate-police-entry?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="auth-warm-zone-joint-extraction?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="auth-triage-and-c-abcde-care?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="civ-silence-phones?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="civ-avoid-network-overload?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <steppedValueSet variable="seed-value" first="1" step="1" last="30"></steppedValueSet>
+      </constants>
+      <subExperiments>
+        <subExperiment>
+          <enumeratedValueSet variable="auth-immediate-police-entry?">
+            <value value="true"></value>
+            <value value="false"></value>
+          </enumeratedValueSet>
+        </subExperiment>
+        <subExperiment>
+          <enumeratedValueSet variable="auth-warm-zone-joint-extraction?">
+            <value value="false"></value>
+          </enumeratedValueSet>
+        </subExperiment>
+        <subExperiment>
+          <enumeratedValueSet variable="auth-triage-and-c-abcde-care?">
+            <value value="false"></value>
+          </enumeratedValueSet>
+        </subExperiment>
+        <subExperiment>
+          <enumeratedValueSet variable="civ-silence-phones?">
+            <value value="false"></value>
+          </enumeratedValueSet>
+        </subExperiment>
+        <subExperiment>
+          <enumeratedValueSet variable="civ-avoid-network-overload?">
+            <value value="false"></value>
+          </enumeratedValueSet>
+        </subExperiment>
+      </subExperiments>
+    </experiment>
+  </experiments>
+</model>
